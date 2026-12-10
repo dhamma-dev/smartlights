@@ -211,7 +211,7 @@ export function createTracker({ points, sure, focal, W, H }) {
     const good = errors.filter((e) => e < 4).length;
     // Trusted when plenty of lights agree, and they are most of what could be paired at all. How
     // closely they agree depends on how good the map is; `error` says, for the caller to judge.
-    if (good < 10 || good < matches.length * 0.6 || median(errors) > 3.5) return (why = `poor fit: ${good} of ${matches.length} good, median ${median(errors).toFixed(1)}`), null;
+    if (good < 12 || good < matches.length * 0.6 || median(errors) > 3.5) return (why = `poor fit: ${good} of ${matches.length} good, median ${median(errors).toFixed(1)}`), null;
     cam = pose;
     fresh = false;
     why = '';

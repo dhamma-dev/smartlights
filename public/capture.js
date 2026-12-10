@@ -136,7 +136,8 @@ export async function capture({ video, count, space, sendFrame, save, onStatus, 
   const cam = makeCamera(video);
   const { W, H } = cam;
   const tracker = createTracker({ points: space.points, sure: space.sure, focal: space.focal, W, H });
-  Object.assign(report, { capture: true, video: cam.size, count, located: space.located, focal: space.focal, blinks: 0, lost: 0, errors: [], starts: [], tracked: 0, missed: 0, misses: [] });
+  Object.assign(report, { capture: true, video: cam.size, count, located: space.located, focal: space.focal, blinks: 0, lost: 0, errors: [], starts: [], tracked: 0, missed: 0, thin: 0, misses: [] });
+  const enough = (space.located || 0) * 0.15;
   const check = () => {
     if (signal?.aborted) throw new Error('Capture cancelled');
   };
@@ -214,7 +215,14 @@ export async function capture({ video, count, space, sendFrame, save, onStatus, 
     const table = poseTable(got.cam);
     const centre = [table[0][3], table[1][3], table[2][3]];
     const forward = [-table[0][2], -table[1][2], -table[2][2]];
-    const fresh = got.moved < SHARP && got.error < 3 && isNew(centre, forward);
+    // A camera placed from a few lights bunched together can be well out while seeming to fit:
+    // a photograph is kept only when a fair number are in view and they are spread across it.
+    const xs = got.matched.map((m) => m.x);
+    const ys = got.matched.map((m) => m.y);
+    const spread = Math.min(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) / Math.max(W, H);
+    const plenty = got.matched.length >= Math.max(15, Math.min(40, enough)) && spread > 0.2;
+    if (!plenty) report.thin++;
+    const fresh = plenty && got.moved < SHARP && got.error < 3 && isNew(centre, forward);
     if (fresh) {
       const name = `${String(kept.length + 1).padStart(4, '0')}.jpg`;
       kept.push({ name, centre, forward, table, truth: truth?.() });
