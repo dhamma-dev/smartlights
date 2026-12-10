@@ -157,7 +157,7 @@ function refresh() {
   $('#btn-calibrate').disabled = !video.srcObject || state.busy;
   $('#btn-scan').disabled = !video.srcObject || state.busy;
   $('#btn-scan').hidden = state.scanning;
-  $('#btn-capture').hidden = state.scanning || !state.space || state.space.flat || !state.space.focal;
+  $('#btn-capture').hidden = state.scanning;
   $('#btn-capture').disabled = !video.srcObject || state.busy;
   $('#btn-calibrate').hidden = state.scanning;
   $('#btn-finish').hidden = !state.scanning;
@@ -908,7 +908,11 @@ $('#btn-camera').onclick = async () => {
 };
 $('#btn-calibrate').onclick = () => runCalibration(false);
 $('#btn-scan').onclick = () => runCalibration(true);
-$('#btn-capture').onclick = () => runCapture();
+$('#btn-capture').onclick = () => {
+  // It needs the lights mapped in 3D to know where the camera is.
+  if (!state.space || state.space.flat || !state.space.focal) return say('Capturing the room needs the lights mapped in 3D first: use Scan in 3D, then come back to this.');
+  runCapture();
+};
 $('#btn-finish').onclick = () => finishWalk?.();
 $('#btn-cancel').onclick = () => abort?.abort();
 
