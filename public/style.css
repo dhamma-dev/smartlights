@@ -1,0 +1,107 @@
+* { box-sizing: border-box; }
+
+html, body { margin: 0; height: 100%; background: #0b0d11; color: #dfe3e8;
+  font: 15px/1.4 system-ui, sans-serif; -webkit-tap-highlight-color: transparent; }
+
+#lab { display: none; }
+body.lab { display: grid; grid-template-columns: 1fr 400px; height: 100vh; }
+body.lab #lab { display: block; min-width: 0; }
+body.lab main { overflow-y: auto; border-left: 1px solid #1c2028; }
+#simframe { width: 100%; height: 100%; border: 0; display: block; }
+
+main > * { flex-shrink: 0; }
+main { max-width: 640px; margin: 0 auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+h1 { font-size: 17px; margin: 0; font-weight: 600; }
+nav { display: flex; background: #161a21; border-radius: 9px; padding: 3px; }
+nav button { border: 0; background: none; padding: 6px 14px; border-radius: 7px; }
+nav button.on { background: #2b3340; }
+
+select { font: inherit; color: inherit; background: #1a1e26; border: 1px solid #2a303b;
+  border-radius: 8px; padding: 8px 10px; min-width: 0; max-width: 100%; }
+.grow select { flex: 1; }
+#views[hidden] { display: none; }
+button, .file { font: inherit; color: inherit; background: #1a1e26; border: 1px solid #2a303b;
+  border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+button:disabled { opacity: 0.4; cursor: default; }
+button.on { background: #2f5fd0; border-color: #2f5fd0; }
+button.primary { background: #2f5fd0; border-color: #2f5fd0; font-weight: 600; }
+button.primary:disabled { background: #1a1e26; border-color: #2a303b; }
+.file input { display: none; }
+
+#stage { --ar: 0.75; position: relative; width: min(100%, calc(64vh * var(--ar)));
+  width: min(100%, calc(64dvh * var(--ar)));
+  aspect-ratio: var(--ar); margin: 0 auto; background: #000; border-radius: 10px; overflow: hidden; }
+#stage > * { position: absolute; inset: 0; width: 100%; height: 100%; }
+#video { object-fit: contain; }
+#paint { opacity: 0.7; touch-action: none; display: none; }
+#overlay { pointer-events: none; }
+#stage-msg { display: flex; align-items: center; justify-content: center; margin: 0; padding: 24px;
+  text-align: center; color: #7d8691; }
+#stage-msg[hidden] { display: none; }
+body[data-tab=draw] #paint { display: block; cursor: crosshair; }
+
+.tab { display: none; flex-direction: column; gap: 10px; }
+body[data-tab=calibrate] .tab[data-for=calibrate],
+body[data-tab=draw] .tab[data-for=draw] { display: flex; }
+
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.grow { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 150px; }
+.grow input { flex: 1; min-width: 0; }
+.label { color: #7d8691; }
+.swatch { width: 34px; height: 34px; padding: 0; border-radius: 50%; border: 2px solid #0b0d11;
+  outline: 2px solid transparent; }
+.swatch.on { outline-color: #fff; }
+#custom { width: 38px; height: 34px; padding: 0; border: 0; background: none; }
+#fx-groups button { border-radius: 999px; padding: 6px 13px; }
+#fx-groups button.open { border-color: #6f8fe0; }
+#fx-list { max-height: 190px; overflow-y: auto; padding: 2px; }
+#fx-list button { padding: 7px 10px; font-size: 14px; }
+#fx-about { color: #c3cad3; min-height: 2.8em; }
+#palette-bar { border-radius: 6px; height: 14px; width: 120px; }
+#music-bars[hidden], #space-mode[hidden], #music-status[hidden] { display: none; }
+progress { width: 100%; height: 6px; accent-color: #2f5fd0; }
+#status, #draw-status, #space-status, #fx-about, #music-status { margin: 0; color: #9aa3ae; min-height: 1.4em; }
+
+/* A phone held sideways: the camera view fills the height on the left, the controls go beside it. */
+@media (orientation: landscape) and (max-height: 560px) {
+  body:not(.lab) main { max-width: none; height: 100dvh; display: grid; align-items: start;
+    grid-template-columns: auto minmax(190px, 1fr); grid-template-rows: auto auto 1fr; gap: 10px 12px;
+    padding: 10px max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left)); }
+  body:not(.lab) #stage { grid-column: 1; grid-row: 1 / span 3; margin: 0;
+    width: min(68vw, calc((100dvh - 20px) * var(--ar))); }
+  body:not(.lab) header { grid-column: 2; grid-row: 1; }
+  body:not(.lab) #views { grid-column: 2; grid-row: 2; }
+  body:not(.lab) .tab { grid-column: 2; grid-row: 3; max-height: 100%; overflow-y: auto; }
+}
+
+/* With the camera on and nothing below it but a few buttons, the picture takes what room there is. */
+@media (orientation: portrait) {
+  body[data-tab=calibrate]:not(.lab) #stage { width: min(100%, calc((100dvh - 250px) * var(--ar))); }
+}
+
+/* While calibrating or scanning on a phone, the camera picture takes the whole screen, with the
+   progress, the guidance and the buttons laid over its foot. */
+body.busy:not(.lab)::before { content: ''; position: fixed; inset: 0; background: #000; z-index: 9; }
+body.busy:not(.lab) #stage { position: fixed; z-index: 10; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: min(100vw, calc(100vh * var(--ar))); width: min(100vw, calc(100dvh * var(--ar)));
+  margin: 0; border-radius: 0; }
+body.busy:not(.lab) .tab[data-for=calibrate] { position: fixed; z-index: 11; left: 0; right: 0; bottom: 0;
+  max-height: none; overflow: visible; flex-direction: column-reverse;
+  padding: 48px 16px max(16px, env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.78) 45%); }
+body.busy:not(.lab) .tab[data-for=calibrate] .row { justify-content: center; }
+body.busy:not(.lab) .tab[data-for=calibrate] .row button { padding: 12px 26px; font-size: 16px; border-radius: 999px; }
+body.busy:not(.lab) #save-as { display: none; }
+body.busy:not(.lab) #status { color: #fff; text-align: center; font-size: 16px; text-shadow: 0 1px 3px #000; }
+
+/* Choosing a viewing angle by turning a model of the lights (angle.js). */
+.angle-picker { position: fixed; inset: 0; z-index: 20; background: #05070a; display: flex; flex-direction: column; }
+body.lab .angle-picker { left: auto; width: 400px; }
+.angle-picker canvas { flex: 1; min-height: 0; width: 100%; touch-action: none; cursor: grab; }
+.angle-foot { padding: 10px 16px max(16px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 10px; }
+.angle-foot p { margin: 0; text-align: center; color: #c3cad3; }
+.angle-foot .row { justify-content: center; }
+.angle-foot button { padding: 12px 22px; font-size: 16px; border-radius: 999px; }
+#view-angle[hidden] { display: none; }

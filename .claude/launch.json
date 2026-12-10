@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "smartlights",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["server.js"],
+      "port": 8080
+    },
+    {
+      "name": "smartlights-real",
+      "runtimeExecutable": "env",
+      "runtimeArgs": ["WLED=192.168.1.85", "node", "server.js"],
+      "port": 8080
+    }
+  ]
+}

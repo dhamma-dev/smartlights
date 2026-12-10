@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Light string simulator</title>
+  <style>
+    html, body { height: 100%; margin: 0; background: #07080a; color: #cfd4da;
+      font: 13px/1.4 system-ui, sans-serif; }
+    body { display: flex; flex-direction: column; }
+    #bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px;
+      background: #0e1014; border-bottom: 1px solid #1c2028; }
+    #bar .hint { margin-left: auto; color: #7d8691; }
+    select, button { font: inherit; color: inherit; background: #1a1e26; border: 1px solid #2a303b;
+      border-radius: 6px; padding: 5px 10px; }
+    button:hover, select:hover { background: #222834; }
+    #wrap { flex: 1; min-height: 0; overflow: hidden; }
+    canvas { width: 100%; height: 100%; touch-action: none; cursor: grab; display: block; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <select id="scene-select" aria-label="Scene"></select>
+    <select id="density-select" aria-label="How closely the lights are spaced">
+      <option value="0.5">Sparse lights</option>
+      <option value="1">Normal spacing</option>
+      <option value="2">Dense lights</option>
+    </select>
+    <select id="room-select" aria-label="How lit the room is">
+      <option value="0.25">Dark room</option>
+      <option value="1">Dim room</option>
+      <option value="3.5">Lit room</option>
+    </select>
+    <select id="camera-select" aria-label="What kind of picture the camera gives">
+      <option value="phone">Phone camera</option>
+      <option value="clean">Clean picture</option>
+      <option value="plain">Plain (as before)</option>
+    </select>
+    <button id="rehang">Re-hang</button>
+    <button id="drop">Drop all</button>
+    <button id="view">Reset view</button>
+    <button id="camera-only" aria-pressed="false" title="Drags move the camera only, and never pick up a light or an object">Move camera only</button>
+    <button id="walk" aria-pressed="false" title="Carry the camera slowly round the scene, as when walking round the lights for a scan">Walk around</button>
+    <span id="summary"></span>
+    <span class="hint">Drag a light to hang it · click a hung light to let it fall · drag objects to slide them · drag empty space to look around · right-drag or Shift-drag to slide the view · scroll to move in and out</span>
+  </div>
+  <div id="wrap"><canvas id="scene"></canvas></div>
+  <script type="importmap">
+    { "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/examples/jsm/" } }
+  </script>
+  <script type="module" src="/sim.js"></script>
+</body>
+</html>

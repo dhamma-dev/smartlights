@@ -1,0 +1,8 @@
+node_modules/
+.cert/
+calibration.json
+# Scan films from the phone: large, and pictures of the room. One small file of true positions is kept for tests.
+recordings/*
+!recordings/9990001.json
+.claude/settings.local.json
+.DS_Store

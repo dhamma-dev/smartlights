@@ -1,0 +1,1050 @@
+// Phone app: calibrate with the camera, then paint on the lights.
+// With ?cam=sim the "camera" is the simulator running in a frame beside the app.
+
+import { calibrate } from './calibrate.js';
+import { scan } from './scan.js';
+import { reconstruct } from './space.js';
+import { compare } from './compare.js';
+import { createEngine, PALETTES, buildPalette, brushStops } from './fx-core.js';
+import { EFFECTS, GROUPS } from './fx-library.js';
+import { createAudio } from './audio.js';
+import { turn, flatten, pickAngle } from './angle.js';
+
+const $ = (s) => document.querySelector(s);
+const LAB = new URLSearchParams(location.search).get('cam') === 'sim';
+const PW = 480; // paint canvas width in pixels
+
+const stage = $('#stage');
+const video = $('#video');
+const paint = $('#paint'); // what is shown and sampled: effect + ink
+const overlay = $('#overlay'); // light position markers
+const pctx = paint.getContext('2d', { willReadFrequently: true });
+const octx = overlay.getContext('2d');
+const ink = document.createElement('canvas'); // the user's strokes
+const ictx = ink.getContext('2d');
+const engine = createEngine(EFFECTS);
+const audio = createAudio();
+
+const state = {
+  count: 0,
+  strings: [], // how many lights on each separate string
+  space: null, // the lights' positions in 3D, once two or more viewpoints allow it
+  brightness: 1,
+  views: [], // saved viewpoints for this number of lights: { id, name, count, aspect, points, pose }
+  viewId: null, // the viewpoint in use
+  points: null, // its light positions, 0..1 of the camera image
+  preview: null, // positions found so far while calibrating
+  tab: 'calibrate',
+  busy: false,
+  effect: 'none',
+  color: '#ff2d55',
+  size: 34,
+  erase: false,
+  dirty: true,
+};
+// How the effects are played. Kept between visits.
+const fx = {
+  palette: 'own', // a palette id, 'own' for each effect's own colours, or 'brush' for the brush colour
+  speed: 1,
+  size: 1,
+  space: '3d', // '3d', or 'view' to lay effects flat over the lights as seen from the viewpoint
+  group: 'flow',
+  shuffle: false,
+  ...JSON.parse(localStorage.getItem('fx') || '{}'),
+};
+const saveFx = () => localStorage.setItem('fx', JSON.stringify(fx));
+let stale = true; // the engine needs to be told where the lights are
+let abort = null;
+const drawings = new Map(); // viewpoint id -> { ink, effect }: each viewpoint keeps its own picture
+
+// ---- server ----
+
+async function getJSON(url) {
+  return (await fetch(url)).json();
+}
+
+// Only one device drives the lights at a time (see the server). This device asks to take over when
+// its user touches the page or calibrates; if another has taken over since, it stands down.
+let me = localStorage.getItem('device');
+if (!me) localStorage.setItem('device', (me = Math.random().toString(36).slice(2)));
+let take = false;
+let stoodDown = false;
+for (const type of ['pointerdown', 'keydown', 'change']) {
+  document.addEventListener(type, () => {
+    take = true;
+    if (stoodDown) {
+      stoodDown = false;
+      state.dirty = true;
+      $('#draw-status').textContent = '';
+      refresh();
+    }
+  }, true);
+}
+
+async function sendFrame(buf) {
+  const headers = { 'X-Client': me };
+  if (take || state.busy) headers['X-Take'] = '1';
+  const res = await fetch('/api/frame', { method: 'POST', body: buf, headers });
+  if (res.ok) take = false;
+  if (res.status === 423) {
+    const err = new Error('Another device is driving the lights. Tap anywhere here to take over.');
+    err.stoodDown = true;
+    throw err;
+  }
+  if (res.status === 400) throw new Error('The number of lights changed. Calibrate again.');
+}
+
+// ---- layout ----
+
+// The shape of the drawing surface: that of the viewpoint in use.
+function setAspect(aspect) {
+  const h = Math.round(PW / aspect);
+  if (paint.height !== h || paint.width !== PW) {
+    for (const c of [paint, ink]) {
+      c.width = PW;
+      c.height = h;
+    }
+    state.dirty = true;
+    stale = true;
+  }
+  fitStage();
+}
+
+// The shape of the box on screen. While the camera is what is being looked at, it is the camera
+// picture's own shape, whatever that is right now, so the picture is never stretched; otherwise
+// the viewpoint's. Phones report the picture's shape late, and change it when turned, so this is
+// asked again whenever anything changes and on a slow tick.
+function fitStage() {
+  const live = video.srcObject && video.videoWidth && (state.busy || state.tab === 'calibrate' || !state.points);
+  const aspect = String(live ? video.videoWidth / video.videoHeight : paint.width / paint.height);
+  if (stage.style.getPropertyValue('--ar') === aspect) return;
+  stage.style.setProperty('--ar', aspect);
+  drawOverlay();
+}
+
+function drawOverlay() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = stage.clientWidth;
+  const h = stage.clientHeight;
+  overlay.width = w * dpr;
+  overlay.height = h * dpr;
+  octx.scale(dpr, dpr);
+  const points = state.busy ? state.preview : state.points;
+  if (!points) return;
+  octx.lineWidth = 1.5;
+  for (const p of points) {
+    if (state.busy && !state.scanning && !p.seen) continue;
+    octx.beginPath();
+    octx.arc(p.x * w, p.y * h, 4, 0, Math.PI * 2);
+    // During a scan: green is mapped, amber is recognised but wants another angle, faint is
+    // not yet recognised.
+    octx.strokeStyle = p.state === 'done' ? 'rgba(90,230,120,0.95)' : p.state === 'more' ? 'rgba(255,170,60,0.95)' : p.state === 'new' ? 'rgba(255,255,255,0.45)' : p.seen ? 'rgba(255,255,255,0.85)' : 'rgba(255,170,60,0.9)';
+    octx.stroke();
+  }
+}
+
+function setTab(tab) {
+  state.tab = tab;
+  document.body.dataset.tab = tab;
+  for (const b of document.querySelectorAll('nav button')) b.classList.toggle('on', b.dataset.tab === tab);
+  state.dirty = true;
+  fitStage();
+}
+
+function refresh() {
+  document.body.classList.toggle('busy', state.busy);
+  $('#btn-calibrate').disabled = !video.srcObject || state.busy;
+  $('#btn-scan').disabled = !video.srcObject || state.busy;
+  $('#btn-scan').hidden = state.scanning;
+  $('#btn-calibrate').hidden = state.scanning;
+  $('#btn-finish').hidden = !state.scanning;
+  $('#btn-camera').hidden = !!video.srcObject || state.busy;
+  $('#btn-cancel').hidden = !state.busy;
+  $('nav [data-tab=draw]').disabled = !state.points || state.busy;
+  $('#stage-msg').hidden = !!video.srcObject || !!state.points;
+  if (state.points) {
+    const hidden = state.points.filter((p) => !p.seen).length;
+    $('#draw-status').textContent =
+      `${state.points.length} lights mapped` + (hidden ? `, ${hidden} hidden from the camera and estimated` : '');
+  }
+  drawOverlay();
+}
+
+const say = (text) => ($('#status').textContent = text);
+
+// ---- camera and calibration ----
+
+async function startCamera() {
+  let stream;
+  if (LAB) {
+    const sim = $('#simframe').contentDocument?.getElementById('scene');
+    if (!sim) throw new Error('The simulator is still loading. Try again in a moment.');
+    stream = sim.captureStream(30);
+  } else {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('This page cannot use the camera. Open the https:// address the server printed.');
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } },
+    });
+  }
+  video.srcObject = stream;
+  await video.play();
+  const began = performance.now();
+  while (!video.videoWidth) {
+    if (performance.now() - began > 5000) throw new Error('The camera did not start. Try again.');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (!state.points) setAspect(video.videoWidth / video.videoHeight);
+  fitStage();
+}
+
+function stopCamera() {
+  for (const track of video.srcObject?.getTracks?.() || []) track.stop();
+  video.srcObject = null;
+}
+
+// True if the camera is delivering new pictures right now.
+function cameraAlive(wait = 800) {
+  const track = video.srcObject?.getVideoTracks?.()[0];
+  if (!track || track.readyState !== 'live' || track.muted || video.paused) return Promise.resolve(false);
+  return new Promise((done) => {
+    const before = video.currentTime;
+    const timer = setTimeout(() => done(video.currentTime !== before), wait);
+    video.requestVideoFrameCallback?.(() => {
+      clearTimeout(timer);
+      done(true);
+    });
+  });
+}
+
+let cameraOwed = false; // the camera was on when the page was left, and wants starting again
+// A fresh camera, as reloading the page would give. On phones the picture is prone to freezing
+// once a scan or calibration has used it (and after the page has been in the background), and
+// only a new stream reliably brings it back. Does nothing in the lab, where the "camera" is the
+// simulator's canvas.
+async function restartCamera() {
+  if (LAB || !video.srcObject) return;
+  stopCamera();
+  if (document.hidden) {
+    // The phone is asleep or showing something else: no camera to be had until it is back.
+    cameraOwed = true;
+    refresh();
+    return;
+  }
+  try {
+    await startCamera();
+  } catch (err) {
+    say(err.message); // the Start camera button is back, for another try
+  }
+  refresh();
+}
+
+// Before a run: make sure pictures are really arriving, rather than reading a frozen one.
+async function ensureCamera() {
+  if (LAB || await cameraAlive()) return;
+  await video.play().catch(() => {});
+  if (await cameraAlive()) return;
+  await restartCamera();
+  if (!video.srcObject) throw new Error('The camera stopped. Tap Start camera.');
+}
+
+// Phones report the picture's shape late and change it when turned: follow it.
+for (const type of ['resize', 'loadedmetadata', 'playing']) {
+  video.addEventListener(type, () => {
+    fitStage();
+    if (video.videoWidth && state.points && !state.busy && Math.abs(video.videoWidth / video.videoHeight - paint.width / paint.height) > 0.01) {
+      $('#draw-status').textContent = 'The camera view changed shape since calibrating. Calibrate again from here.';
+    }
+  });
+}
+setInterval(fitStage, 500);
+// Coming back to the page: phones stop the camera while it is in the background.
+// And a scan or calibration cannot survive it: the lights kept changing with nobody watching, and
+// the picture comes back a different size. Stop the run cleanly rather than carry on with nonsense.
+document.addEventListener('visibilitychange', async () => {
+  if (LAB) return;
+  if (document.hidden) {
+    if (state.busy) {
+      leftMidRun = true;
+      abort?.abort();
+    }
+    return;
+  }
+  if (cameraOwed) {
+    cameraOwed = false;
+    try {
+      await startCamera();
+    } catch (err) {
+      say(err.message);
+    }
+    refresh();
+  } else if (!state.busy && video.srcObject && !(await cameraAlive())) restartCamera();
+});
+let leftMidRun = false;
+
+// `walk` is false for a still calibration from one spot, true for a walk-around scan (scan.js),
+// which also keeps what the lights looked like from other spots along the walk.
+let finishWalk = null;
+async function runCalibration(walk = false) {
+  abort = new AbortController();
+  state.busy = true;
+  state.scanning = walk;
+  if (walk) simCamera()?.only?.(true); // in the lab: drags move the simulator's camera, nothing else
+  state.preview = [];
+  refresh();
+  const report = { agent: navigator.userAgent };
+  // Keep the screen from dimming or locking part-way through.
+  const awake = await navigator.wakeLock?.request('screen').catch(() => null);
+  report.awake = !!awake;
+  leftMidRun = false;
+  try {
+    await ensureCamera();
+    const config = await getJSON('/api/config');
+    state.strings = config.strings;
+    if (config.count !== state.count) {
+      // The lights changed: viewpoints made for the old set no longer apply.
+      state.count = config.count;
+      state.viewId = null;
+      await loadViews();
+    }
+    const shared = { video, count: state.count, strings: config.strings, sendFrame, signal: abort.signal, onStatus: say };
+    const result = walk
+      ? await scan({
+        ...shared,
+        report,
+        until: new Promise((done) => (finishWalk = done)),
+        onProgress(now) {
+          state.preview = now.points;
+          $('#progress').value = now.guide.maps ? now.guide.placed / state.count : 0;
+          drawOverlay();
+        },
+      })
+      : await calibrate({
+        ...shared,
+        report,
+        onProgress(fraction, points) {
+          state.preview = points;
+          $('#progress').value = fraction;
+          drawOverlay();
+        },
+      });
+    // Save it as a new viewpoint, or over the one chosen in the "save as" menu.
+    const replace = state.views.find((v) => v.id === $('#save-as').value);
+    let number = state.views.length + 1;
+    while (state.views.some((v) => v.name === `Viewpoint ${number}`)) number++;
+    const view = {
+      id: replace?.id,
+      name: replace?.name || `Viewpoint ${number}`,
+      count: result.count, aspect: result.aspect, points: result.points, frames: result.frames, more: result.more,
+      pose: simCamera()?.get(), // in the lab, where the simulator's camera was
+    };
+    const res = await fetch('/api/views', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(view),
+    });
+    view.id = (await res.json()).id;
+    drawings.delete(view.id);
+    await loadViews();
+    useView(view.id);
+    say(walk
+      ? `Recognised ${result.found} of ${result.count} lights from ${result.frames.length + 1} spots along the walk. Saved as "${view.name}".`
+      : `Found ${result.seen} of ${result.count} lights. Saved as "${view.name}".`);
+    if (state.effect === 'none') setEffect('rainbow');
+    setTab('draw');
+  } catch (err) {
+    report.error = err.message;
+    if (leftMidRun) report.left = true;
+    say(leftMidRun ? `The phone went to sleep or the page was left, so the ${walk ? 'scan' : 'calibration'} was stopped. Start it again.` : err.message);
+    sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
+  } finally {
+    // Send the numbers to the server's log so a failed run on a phone can be diagnosed.
+    fetch('/api/log', { method: 'POST', body: JSON.stringify(report) }).catch(() => {});
+    state.busy = false;
+    if (state.scanning) {
+      simCamera()?.only?.(false);
+      simCamera()?.walk?.(false);
+    }
+    state.scanning = false;
+    $('#progress').value = 0;
+    awake?.release().catch(() => {});
+    refresh();
+    await restartCamera();
+  }
+}
+
+// ---- viewpoints ----
+
+const simCamera = () => (LAB ? $('#simframe').contentWindow?.simCamera : null);
+
+// Fetch the saved viewpoints and keep the ones made for the current number of lights.
+async function loadViews() {
+  state.views = (await getJSON('/api/views')).filter((v) => v.count === state.count);
+  const options = (select, first) => {
+    select.replaceChildren(...first, ...state.views.map((v) => new Option(v.name, v.id)));
+  };
+  options($('#view-select'), []);
+  options($('#save-as'), [new Option('Save as a new viewpoint', '')]);
+  for (const o of $('#save-as').options) if (o.value) o.textContent = `Replace "${o.textContent}"`;
+  $('#views').hidden = !state.views.length;
+  $('#save-as').hidden = !state.views.length;
+  $('#view-select').value = state.viewId || '';
+  updateSpace();
+}
+
+// With two or more viewpoints, work out where the lights are in 3D (space.js). It takes a moment,
+// so it runs after the page has had a chance to redraw.
+// A viewpoint chosen by turning the model holds only its angle to rely on: where each light falls
+// in it is worked out again from whatever the map is now.
+function refreshAngles(space) {
+  if (space.points.length !== state.count) return;
+  for (const v of state.views) {
+    if (!v.pose?.angle) continue;
+    const flat = flatten(space.points, space.sure, v.pose.angle);
+    v.points = flat.points;
+    v.aspect = flat.aspect;
+    if (v.id === state.viewId) {
+      state.points = v.points;
+      setAspect(v.aspect);
+      refresh();
+    }
+  }
+}
+
+let spaceJob = 0;
+function updateSpace() {
+  const job = ++spaceJob;
+  const tell = (text) => ($('#space-status').textContent = text);
+  const set = (space) => {
+    state.space = space;
+    stale = true;
+    $('#space-mode').hidden = !space || space.flat;
+    $('#view-angle').hidden = !space || space.flat;
+    if (space && !space.flat) refreshAngles(space);
+  };
+  // Viewpoints chosen by turning the model (angle.js) are made from the map, not evidence for it.
+  const real = state.views.filter((v) => !v.pose?.angle);
+  // A walk-around scan brings several spots with it; a still calibration is one spot.
+  // Several scans together bring hundreds of in-between pictures, more than is worth the wait:
+  // an even share of each scan's is kept, up to a total.
+  const MOST_EXTRA = 200;
+  const extras = real.reduce((sum, v) => sum + (v.more?.length || 0), 0);
+  const keepEvery = Math.max(1, extras / MOST_EXTRA);
+  const spots = real.flatMap((v) => [
+    v,
+    ...(v.frames || []).map((points) => ({ aspect: v.aspect, points })),
+    ...(v.more || [])
+      .filter((_, k) => Math.floor((k + 1) / keepEvery) > Math.floor(k / keepEvery))
+      .map((points) => ({ aspect: v.aspect, points, extra: true })),
+  ]);
+  if (spots.length < 2) {
+    set(null);
+    tell('Effects are laid flat over the lights as seen from this viewpoint. Calibrate from a second, different spot, or use Scan in 3D, and they run in true 3D, right from any angle.');
+    return;
+  }
+  tell('Working out where the lights are in 3D…');
+  buildSpace(spots, state.strings).then((space) => {
+    if (job !== spaceJob) return;
+    if (!space || !space.located) {
+      set(null);
+      tell('Could not build a 3D map from these viewpoints. Try one from a more different angle.');
+    } else if (space.flat) {
+      set(space);
+      tell('The lights look flat from these viewpoints (or the spots are too close together), so effects stay flat. A viewpoint from further round the side adds depth.');
+    } else {
+      set(space);
+      const rest = state.count - space.located;
+      tell(`3D map: ${space.located} of ${state.count} lights located from ${space.views} pictures.` +
+        (rest ? ` The other ${rest} are placed by guesswork along the string; a scan from another side fills them in.` : '') +
+        checkAgainstSimulator(space));
+      // The simulator's lights may still be settling when the page has just loaded: mark it again.
+      if (LAB) {
+        const text = $('#space-status').textContent;
+        setTimeout(() => {
+          if (job !== spaceJob || $('#space-status').textContent !== text) return;
+          const cut = text.indexOf(' Checked against the simulator');
+          tell((cut < 0 ? text : text.slice(0, cut)) + checkAgainstSimulator(space));
+        }, 6000);
+      }
+    }
+  });
+}
+
+// The map is worked out by a background worker, so the page stays usable meanwhile (several
+// scans together can take many seconds); without workers, on the page itself.
+let spaceWorker;
+function buildSpace(spots, strings) {
+  try {
+    spaceWorker ??= new Worker(new URL('./map-worker.js', import.meta.url), { type: 'module' });
+  } catch {
+    spaceWorker = null;
+  }
+  if (!spaceWorker) {
+    return new Promise((done) => setTimeout(() => {
+      try {
+        done(reconstruct(spots, strings));
+      } catch (err) {
+        console.error(err);
+        done(null);
+      }
+    }, 60));
+  }
+  const id = ++spaceAsked;
+  return new Promise((done) => {
+    const hear = ({ data }) => {
+      if (data.id !== id) return;
+      spaceWorker.removeEventListener('message', hear);
+      done(data.space);
+    };
+    spaceWorker.addEventListener('message', hear);
+    spaceWorker.postMessage({ id, views: spots, strings, whole: true });
+  });
+}
+let spaceAsked = 0;
+
+// In the lab the simulator knows where every light really is, so the 3D map can be marked:
+// line it up with the truth and say how far out the lights are. Returns a sentence for the
+// status line (empty outside the lab), and leaves the details in window.lastCheck.
+function checkAgainstSimulator(space) {
+  const truth = LAB && $('#simframe').contentWindow?.simLights?.();
+  if (!truth || truth.length !== space.points.length) return '';
+  const pc = (v) => (v * 100).toFixed(1) + '%';
+  const all = truth.map(() => true);
+  const located = compare(space, { points: truth, sure: all }, true);
+  window.lastCheck = { located };
+  if (located.mirrored) return ' Checked against the simulator: the map is a mirror image of the real layout.';
+  if (located.median === undefined) return '';
+  const out = located.each.filter((e) => e.apart > 0.05).sort((a, b) => b.apart - a.apart);
+  let text = ` Checked against the simulator's true positions: the located lights are typically ${pc(located.median)} of the layout's width out, ` +
+    `the worst ${pc(located.worst)}; ${located.both - out.length} of ${located.both} are within 5%` +
+    (out.length ? ` (out: light ${out.slice(0, 6).map((e) => `${e.i + 1} by ${pc(e.apart)}`).join(', ')}${out.length > 6 ? ', …' : ''}).` : '.');
+  // The guessed lights, measured in the frame that fits the located ones.
+  const guessed = space.points.map((_, i) => i).filter((i) => !space.sure[i]);
+  if (guessed.length && located.fit) {
+    const far = guessed.map((i) => Math.hypot(...located.fit(space.points[i]).map((v, k) => v - truth[i][k])) / located.size).sort((a, b) => a - b);
+    window.lastCheck.guessed = far;
+    text += ` The ${guessed.length} guessed lights are typically ${pc(far[far.length >> 1])} out, the worst ${pc(far[far.length - 1])}.`;
+  }
+  return text;
+}
+
+// Switch to a viewpoint: its light positions, its camera shape and its own picture.
+function useView(id) {
+  if (state.viewId && state.points) {
+    const keep = document.createElement('canvas');
+    keep.width = ink.width;
+    keep.height = ink.height;
+    keep.getContext('2d').drawImage(ink, 0, 0);
+    drawings.set(state.viewId, { ink: keep, effect: state.effect });
+  }
+  const view = state.views.find((v) => v.id === id) || null;
+  state.viewId = view?.id || null;
+  state.points = view?.points || null;
+  stale = true;
+  if (view) {
+    setAspect(view.aspect);
+    ictx.globalCompositeOperation = 'source-over';
+    ictx.clearRect(0, 0, ink.width, ink.height);
+    const mine = drawings.get(view.id);
+    if (mine) {
+      ictx.drawImage(mine.ink, 0, 0, ink.width, ink.height);
+      setEffect(mine.effect);
+    }
+    localStorage.setItem('viewpoint', view.id);
+    if (view.pose?.pos) simCamera()?.set(view.pose);
+  }
+  $('#view-select').value = state.viewId || '';
+  $('#roll').value = view?.pose?.roll || 0;
+  state.dirty = true;
+  refresh();
+}
+
+// ---- drawing ----
+
+function setEffect(name, options) {
+  const def = EFFECTS.find((e) => e.id === name);
+  state.effect = def ? name : 'none';
+  engine.setEffect(state.effect, options);
+  for (const b of document.querySelectorAll('[data-effect]')) b.classList.toggle('on', b.dataset.effect === state.effect);
+  $('#fx-about').textContent = def ? `${def.name}: ${def.about}` : 'Pick an effect, or just draw.';
+  if (def && def.group !== fx.group && !fx.shuffle) showGroup(def.group);
+  if (def?.music && !audio.state.on) setMusic(true);
+  fx.effect = state.effect;
+  saveFx();
+  showPalette();
+  state.dirty = true;
+}
+
+// The list of effects in one group.
+function showGroup(id) {
+  fx.group = id;
+  saveFx();
+  for (const b of document.querySelectorAll('[data-group]')) b.classList.toggle('open', b.dataset.group === id);
+  $('#fx-list').replaceChildren(...EFFECTS.filter((e) => e.group === id).map((e) => {
+    const b = document.createElement('button');
+    b.textContent = e.name;
+    b.dataset.effect = e.id;
+    b.title = e.about;
+    b.classList.toggle('on', e.id === state.effect);
+    b.onclick = () => {
+      setShuffle(false);
+      setEffect(e.id);
+    };
+    return b;
+  }));
+}
+
+// Shuffle: move on to another effect every so often, blending from one to the next.
+const SHUFFLE_MS = 18000;
+let nextShuffle = 0;
+function setShuffle(on) {
+  fx.shuffle = on;
+  saveFx();
+  $('#shuffle').classList.toggle('on', on);
+  nextShuffle = 0;
+}
+function shuffleOn(t) {
+  if (!fx.shuffle || t < nextShuffle) return;
+  nextShuffle = t + SHUFFLE_MS;
+  const pool = EFFECTS.filter((e) => e.id !== state.effect && (audio.state.on || !e.music));
+  setEffect(pool[(Math.random() * pool.length) | 0].id);
+}
+
+async function setMusic(on) {
+  const note = $('#music-status');
+  if (on) {
+    const mode = await audio.start();
+    note.textContent = mode === 'mic'
+      ? 'Listening. Effects move with the music; the Music group is built for it.'
+      : 'The microphone could not be used, so a built-in drum beat is standing in.';
+  } else audio.stop();
+  note.hidden = !on;
+  $('#music').classList.toggle('on', on);
+  $('#music-bars').hidden = !on;
+}
+
+function drawMusic(a) {
+  const c = $('#music-bars');
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, c.width, c.height);
+  const w = c.width / a.bands.length;
+  a.bands.forEach((v, b) => {
+    g.fillStyle = a.hit ? '#fff' : `hsl(${200 - b * 9} 90% 60%)`;
+    g.fillRect(b * w, c.height * (1 - v), w - 1, c.height * v + 1);
+  });
+}
+
+function showPalette() {
+  const def = EFFECTS.find((e) => e.id === state.effect);
+  const id = fx.palette === 'own' ? def?.palette || 'rainbow' : fx.palette;
+  const p = PALETTES.find((q) => q.id === id);
+  const lut = (p ? buildPalette(p.stops, p.loop) : buildPalette(brushStops(state.color), false)).loop;
+  const c = $('#palette-bar');
+  const g = c.getContext('2d');
+  for (let x = 0; x < c.width; x++) {
+    const j = Math.floor((x / c.width) * 256) * 3;
+    g.fillStyle = `rgb(${lut[j] * 255},${lut[j + 1] * 255},${lut[j + 2] * 255})`;
+    g.fillRect(x, 0, 1, c.height);
+  }
+}
+
+// Tell the engine where the lights are: in 3D when the map exists, otherwise laid flat as this
+// viewpoint sees them. Either way they are fitted into a box from -1 to 1.
+function placeLights() {
+  stale = false;
+  const n = state.points.length;
+  const pos = new Float32Array(n * 3);
+  const ok = new Uint8Array(n);
+  // (A map made for a different number of lights is one that is about to be replaced.)
+  const solid = state.space && !state.space.flat && fx.space === '3d' && state.space.points.length === n;
+  if (solid) {
+    // From a viewpoint chosen by turning the model, "left to right" and "front to back" are as
+    // seen from that angle.
+    const angle = state.views.find((v) => v.id === state.viewId)?.pose?.angle;
+    state.space.points.forEach((p, i) => {
+      if (!p) return;
+      pos.set(angle ? turn(p, angle[0], angle[1]) : p, i * 3);
+      ok[i] = 1;
+    });
+  } else {
+    const aspect = paint.width / paint.height;
+    const seen = state.points.filter((p) => p.x >= 0 || p.y >= 0); // strings never seen are parked off-screen
+    const xs = seen.map((p) => p.x * aspect);
+    const ys = seen.map((p) => -p.y);
+    const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+    const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+    const half = Math.max(Math.max(...xs) - cx, Math.max(...ys) - cy, 1e-6);
+    state.points.forEach((p, i) => {
+      if (p.x < 0 && p.y < 0) return;
+      pos[i * 3] = (p.x * aspect - cx) / half;
+      pos[i * 3 + 1] = (-p.y - cy) / half;
+      ok[i] = 1;
+    });
+  }
+  // Which way is up, as set with the Turn slider: the whole layout turned about the line of sight.
+  const roll = ((state.views.find((v) => v.id === state.viewId)?.pose?.roll || 0) * Math.PI) / 180;
+  if (roll) {
+    const c = Math.cos(roll);
+    const s = Math.sin(roll);
+    for (let i = 0; i < n; i++) {
+      const x = pos[i * 3];
+      const y = pos[i * 3 + 1];
+      pos[i * 3] = x * c - y * s;
+      pos[i * 3 + 1] = x * s + y * c;
+    }
+  }
+  engine.setLights({ pos, ok, strings: state.strings, flat: !solid, sure: solid ? state.space.sure : null });
+}
+
+// Colour for each light: the average of the picture around the light's position.
+function sample() {
+  const w = paint.width;
+  const h = paint.height;
+  const px = pctx.getImageData(0, 0, w, h).data;
+  const out = new Uint8Array(state.points.length * 3);
+  const cover = new Float32Array(state.points.length); // how much of the picture there is at each light
+  state.points.forEach((p, n) => {
+    const cx = Math.round(p.x * w);
+    const cy = Math.round(p.y * h);
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let seen = 0;
+    let solid = 0;
+    for (let y = cy - 2; y <= cy + 2; y++) {
+      for (let x = cx - 2; x <= cx + 2; x++) {
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        const i = (y * w + x) * 4;
+        const a = px[i + 3] / 255;
+        r += px[i] * a;
+        g += px[i + 1] * a;
+        b += px[i + 2] * a;
+        solid += a;
+        seen++;
+      }
+    }
+    if (seen) {
+      out.set([r / seen, g / seen, b / seen], n * 3);
+      cover[n] = solid / seen;
+    }
+  });
+  return { out, cover };
+}
+
+// The server refused a frame: the set of lights has changed (another scene in the simulator, or a
+// restart with different strings). Switch to the viewpoints saved for the new set, if there are any.
+async function resync() {
+  const config = await getJSON('/api/config').catch(() => null);
+  if (!config || config.count === state.count) return;
+  state.count = config.count;
+  state.strings = config.strings;
+  state.viewId = null;
+  state.points = null;
+  await loadViews();
+  useView(state.views[0]?.id);
+  if (state.points && state.effect === 'none') {
+    const before = EFFECTS.find((e) => e.id === fx.effect && !e.music);
+    if (before) setEffect(before.id, { cut: true });
+  }
+  if (state.points) $('#draw-status').textContent = 'The lights changed; switched to a viewpoint saved for this set.';
+  else {
+    say('The lights have changed. Calibrate from here to map the new set.');
+    setTab('calibrate');
+  }
+}
+
+let sending = false;
+let waiting = null;
+async function push(buf) {
+  if (sending) {
+    waiting = buf;
+    return;
+  }
+  sending = true;
+  try {
+    await sendFrame(buf);
+  } catch (err) {
+    $('#draw-status').textContent = err.message;
+    if (err.stoodDown) stoodDown = true;
+    else await resync();
+  }
+  sending = false;
+  if (waiting) {
+    const next = waiting;
+    waiting = null;
+    push(next);
+  }
+}
+
+let lastSent = 0;
+function loop(t) {
+  requestAnimationFrame(loop);
+  if (state.tab !== 'draw' || state.busy || state.picking || !state.points || stoodDown) return;
+  if (t - lastSent < 33 || (state.effect === 'none' && !state.dirty)) return;
+  if (state.points.length !== state.count) return;
+  lastSent = t;
+  state.dirty = false;
+  if (stale) placeLights();
+  shuffleOn(t);
+  const heard = audio.read(t);
+  if (heard.on) drawMusic(heard);
+  const settings = { palette: fx.palette, speed: fx.speed, size: fx.size, brush: state.color };
+  const direct = state.effect === 'none' ? null : engine.render(t, settings, heard);
+  pctx.clearRect(0, 0, paint.width, paint.height);
+  pctx.drawImage(ink, 0, 0);
+  const { out, cover } = sample();
+  if (direct) {
+    // The drawing sits on top of the effect wherever there is ink.
+    for (let i = 0; i < out.length; i++) out[i] = Math.min(255, direct[i] * (1 - cover[(i / 3) | 0]) + out[i]);
+    // Show the effect on the phone as a dot for each light.
+    state.points.forEach((p, n) => {
+      pctx.fillStyle = `rgb(${direct[n * 3]},${direct[n * 3 + 1]},${direct[n * 3 + 2]})`;
+      pctx.beginPath();
+      pctx.arc(p.x * paint.width, p.y * paint.height, 4, 0, Math.PI * 2);
+      pctx.fill();
+    });
+  }
+  if (state.brightness < 1) for (let i = 0; i < out.length; i++) out[i] *= state.brightness;
+  push(out);
+}
+
+function strokeTo(e, from) {
+  const box = paint.getBoundingClientRect();
+  const to = {
+    x: ((e.clientX - box.left) / box.width) * ink.width,
+    y: ((e.clientY - box.top) / box.height) * ink.height,
+  };
+  ictx.globalCompositeOperation = state.erase ? 'destination-out' : 'source-over';
+  ictx.strokeStyle = state.color;
+  ictx.lineWidth = state.size;
+  ictx.lineCap = 'round';
+  ictx.beginPath();
+  ictx.moveTo((from || to).x, (from || to).y);
+  ictx.lineTo(to.x, to.y + 0.01);
+  ictx.stroke();
+  state.dirty = true;
+  return to;
+}
+
+let pen = null;
+paint.addEventListener('pointerdown', (e) => {
+  if (state.tab !== 'draw') return;
+  paint.setPointerCapture(e.pointerId);
+  pen = strokeTo(e, null);
+});
+paint.addEventListener('pointermove', (e) => {
+  if (pen) pen = strokeTo(e, pen);
+});
+for (const type of ['pointerup', 'pointercancel']) paint.addEventListener(type, () => (pen = null));
+
+// ---- controls ----
+
+for (const b of document.querySelectorAll('nav button')) b.onclick = () => setTab(b.dataset.tab);
+
+$('#btn-camera').onclick = async () => {
+  try {
+    await startCamera();
+    say('Aim so every light is in view, keep the phone still, then calibrate.');
+  } catch (err) {
+    say(err.message);
+  }
+  refresh();
+};
+$('#btn-calibrate').onclick = () => runCalibration(false);
+$('#btn-scan').onclick = () => runCalibration(true);
+$('#btn-finish').onclick = () => finishWalk?.();
+$('#btn-cancel').onclick = () => abort?.abort();
+
+const pickColor = (color) => {
+  state.color = color;
+  state.erase = false;
+  $('#eraser').classList.remove('on');
+  for (const s of document.querySelectorAll('.swatch')) s.classList.toggle('on', s.dataset.color === color);
+  if (fx.palette === 'brush') showPalette();
+};
+for (const s of document.querySelectorAll('.swatch')) {
+  s.style.background = s.dataset.color;
+  s.onclick = () => pickColor(s.dataset.color);
+}
+$('#custom').oninput = (e) => pickColor(e.target.value);
+$('#size').oninput = (e) => (state.size = Number(e.target.value));
+$('#eraser').onclick = () => $('#eraser').classList.toggle('on', (state.erase = !state.erase));
+$('#clear').onclick = () => {
+  ictx.clearRect(0, 0, ink.width, ink.height);
+  state.dirty = true;
+};
+$('#fill').onclick = () => {
+  ictx.globalCompositeOperation = 'source-over';
+  ictx.fillStyle = state.color;
+  ictx.fillRect(0, 0, ink.width, ink.height);
+  state.dirty = true;
+};
+$('[data-effect=none]').onclick = () => {
+  setShuffle(false);
+  setEffect('none');
+};
+for (const g of GROUPS) {
+  const b = document.createElement('button');
+  b.textContent = g.name;
+  b.dataset.group = g.id;
+  b.onclick = () => showGroup(g.id);
+  $('#fx-groups').append(b);
+}
+$('#palette').append(
+  new Option("Each effect's own colours", 'own'),
+  new Option('The brush colour', 'brush'),
+  ...PALETTES.map((p) => new Option(p.name, p.id)),
+);
+$('#palette').value = fx.palette;
+$('#palette').onchange = (e) => {
+  fx.palette = e.target.value;
+  saveFx();
+  showPalette();
+};
+// The sliders sit in the middle at "normal" and multiply or divide from there.
+const slider = (id, key, range) => {
+  $(id).value = 50 + (50 * Math.log(fx[key])) / Math.log(range);
+  $(id).oninput = (e) => {
+    fx[key] = range ** ((Number(e.target.value) - 50) / 50);
+    saveFx();
+  };
+};
+slider('#speed', 'speed', 4);
+slider('#scale', 'size', 2.5);
+$('#shuffle').onclick = () => setShuffle(!fx.shuffle);
+$('#music').onclick = () => setMusic(!audio.state.on);
+$('#space-mode').value = fx.space;
+$('#space-mode').onchange = (e) => {
+  fx.space = e.target.value;
+  saveFx();
+  stale = true;
+};
+
+$('#brightness').oninput = (e) => {
+  state.brightness = Number(e.target.value) / 100;
+  state.dirty = true;
+};
+
+$('#view-select').onchange = (e) => useView(e.target.value);
+// Turn: which way is up for the effects, from this viewpoint. Followed live while it is dragged,
+// and kept with the viewpoint when it is let go. Double-tap to set it straight again.
+const turnTo = (degrees, keep) => {
+  const view = state.views.find((v) => v.id === state.viewId);
+  if (!view) return;
+  view.pose = { ...view.pose, roll: degrees };
+  stale = true;
+  state.dirty = true;
+  if (keep) {
+    fetch('/api/views', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(view) }).catch(() => {});
+  }
+};
+$('#roll').oninput = (e) => turnTo(Number(e.target.value), false);
+$('#roll').onchange = (e) => turnTo(Number(e.target.value), true);
+$('#roll').ondblclick = (e) => {
+  e.target.value = 0;
+  turnTo(0, true);
+};
+// Choose the angle the lights are looked at from by turning a model of them (angle.js). The real
+// lights show left, right and top while it is turned.
+$('#view-angle').onclick = async () => {
+  const space = state.space;
+  if (!space || space.flat || state.busy || state.picking || space.points.length !== state.count) return;
+  const current = state.views.find((v) => v.id === state.viewId);
+  state.picking = true;
+  let angle = null;
+  try {
+    angle = await pickAngle({
+      points: space.points,
+      start: current?.pose?.angle || [0, 0],
+      onTurn: (rgb) => sendFrame(rgb.map((v) => v * state.brightness)).catch(() => {}),
+    });
+  } finally {
+    state.picking = false;
+    state.dirty = true;
+  }
+  if (!angle) return;
+  const flat = flatten(space.points, space.sure, angle);
+  // Turning an angle viewpoint again moves it; from any other viewpoint it makes a new one.
+  const replace = current?.pose?.angle ? current : null;
+  let number = 1;
+  while (state.views.some((v) => v.name === `Angle ${number}`)) number++;
+  const view = {
+    id: replace?.id, name: replace?.name || `Angle ${number}`,
+    count: state.count, aspect: flat.aspect, points: flat.points, pose: { angle },
+  };
+  const res = await fetch('/api/views', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(view),
+  });
+  view.id = (await res.json()).id;
+  drawings.delete(view.id);
+  if (state.viewId === view.id) state.viewId = null; // its old drawing no longer fits
+  await loadViews();
+  useView(view.id);
+  setTab('draw');
+};
+$('#view-rename').onclick = async () => {
+  const view = state.views.find((v) => v.id === state.viewId);
+  const name = view && prompt('Name for this viewpoint', view.name)?.trim();
+  if (!name) return;
+  await fetch('/api/views/rename', { method: 'POST', body: JSON.stringify({ id: view.id, name }) });
+  await loadViews();
+};
+$('#view-delete').onclick = async () => {
+  const view = state.views.find((v) => v.id === state.viewId);
+  if (!view || !confirm(`Delete the viewpoint "${view.name}"?`)) return;
+  await fetch('/api/views/delete', { method: 'POST', body: JSON.stringify({ id: view.id }) });
+  drawings.delete(view.id);
+  state.viewId = null;
+  await loadViews();
+  useView(state.views[0]?.id);
+  if (!state.points) setTab('calibrate');
+};
+$('#image').onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const img = await createImageBitmap(file);
+  const k = Math.max(ink.width / img.width, ink.height / img.height);
+  ictx.globalCompositeOperation = 'source-over';
+  ictx.drawImage(img, (ink.width - img.width * k) / 2, (ink.height - img.height * k) / 2, img.width * k, img.height * k);
+  state.dirty = true;
+  e.target.value = '';
+};
+
+// ---- start ----
+
+if (LAB) {
+  window.addEventListener('message', (e) => {
+    if (e.origin === location.origin && e.data === 'lights-changed') resync();
+  });
+  document.body.classList.add('lab');
+  $('#simframe').src = '/sim';
+  $('#btn-camera').textContent = 'Use simulator as camera';
+}
+new ResizeObserver(drawOverlay).observe(stage);
+setAspect(LAB ? 16 / 10 : 3 / 4);
+pickColor(state.color);
+setTab('calibrate');
+
+const config = await getJSON('/api/config');
+state.count = config.count;
+state.strings = config.strings;
+showGroup(GROUPS.some((g) => g.id === fx.group) ? fx.group : 'flow');
+setShuffle(fx.shuffle);
+// Pick up the effect that was playing last time (not a music one: the microphone needs a tap first).
+const lastEffect = EFFECTS.find((e) => e.id === fx.effect && !e.music)?.id;
+setEffect('none');
+if (LAB) Object.assign(window, { labState: state, labFx: fx, labAudio: audio, labEffects: EFFECTS, labSetEffect: setEffect }); // for poking at from the console
+await loadViews();
+if (state.views.length) {
+  const last = localStorage.getItem('viewpoint');
+  useView(state.views.some((v) => v.id === last) ? last : state.views[0].id);
+  say('Using a saved viewpoint. Calibrate again if the lights have moved, or from a new spot to add another.');
+  if (lastEffect && state.effect === 'none') setEffect(lastEffect, { cut: true });
+  setTab('draw');
+}
+refresh();
+requestAnimationFrame(loop);

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Smart Lights</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="lab"><iframe id="simframe" title="Simulator"></iframe></div>
+
+  <main>
+    <header>
+      <h1>Smart Lights</h1>
+      <nav>
+        <button data-tab="calibrate">Calibrate</button>
+        <button data-tab="draw" disabled>Draw</button>
+      </nav>
+    </header>
+
+    <div id="stage">
+      <video id="video" playsinline muted autoplay></video>
+      <canvas id="paint"></canvas>
+      <canvas id="overlay"></canvas>
+      <p id="stage-msg">Start the camera and point it at the lights.</p>
+    </div>
+
+    <div class="row" id="views" hidden>
+      <label class="grow">Viewpoint <select id="view-select"></select></label>
+      <button id="view-angle" hidden title="Choose where the lights are looked at from by turning a model of them">Choose angle</button>
+      <button id="view-rename">Rename</button>
+      <button id="view-delete">Delete</button>
+    </div>
+
+    <section class="tab" data-for="calibrate">
+      <div class="row">
+        <button id="btn-camera" class="primary">Start camera</button>
+        <button id="btn-calibrate" class="primary" disabled>Calibrate</button>
+        <button id="btn-scan" disabled title="Walk around the lights with the camera to map them in 3D">Scan in 3D</button>
+        <button id="btn-finish" class="primary" hidden>Finish</button>
+        <button id="btn-cancel" hidden>Cancel</button>
+        <select id="save-as" aria-label="Where to save this calibration"></select>
+      </div>
+      <progress id="progress" value="0" max="1"></progress>
+      <p id="status">The lights flicker red and blue for a few seconds while the camera watches. Keep the phone still until it finishes. Calibrate from each spot you want to view the lights from; each is saved as its own viewpoint with its own picture. Or tap Scan in 3D and walk slowly around the lights: one pass maps them in 3D.</p>
+    </section>
+
+    <section class="tab" data-for="draw">
+      <div class="row swatches">
+        <button class="swatch" data-color="#ff2d55" aria-label="Red"></button>
+        <button class="swatch" data-color="#ff9500" aria-label="Orange"></button>
+        <button class="swatch" data-color="#ffe600" aria-label="Yellow"></button>
+        <button class="swatch" data-color="#30d158" aria-label="Green"></button>
+        <button class="swatch" data-color="#00c7ff" aria-label="Cyan"></button>
+        <button class="swatch" data-color="#3d5afe" aria-label="Blue"></button>
+        <button class="swatch" data-color="#bf5af2" aria-label="Purple"></button>
+        <button class="swatch" data-color="#ffffff" aria-label="White"></button>
+        <input id="custom" type="color" value="#ff2d55" aria-label="Custom colour">
+      </div>
+      <div class="row">
+        <label class="grow">Brush <input id="size" type="range" min="8" max="120" value="34"></label>
+        <button id="eraser">Eraser</button>
+        <button id="fill">Fill</button>
+        <button id="clear">Clear</button>
+        <label class="file">Image<input id="image" type="file" accept="image/*"></label>
+      </div>
+      <div class="row" id="fx-groups">
+        <button data-effect="none">Off</button>
+      </div>
+      <div class="row" id="fx-list"></div>
+      <p id="fx-about"></p>
+      <div class="row">
+        <label class="grow">Colours <select id="palette"></select></label>
+        <canvas id="palette-bar" width="120" height="14"></canvas>
+      </div>
+      <div class="row">
+        <label class="grow">Speed <input id="speed" type="range" min="0" max="100" value="50"></label>
+        <label class="grow">Size <input id="scale" type="range" min="0" max="100" value="50"></label>
+      </div>
+      <div class="row">
+        <button id="shuffle" title="Move on to another effect every so often">Shuffle</button>
+        <button id="music" title="Let the microphone drive the effects">Music</button>
+        <canvas id="music-bars" width="96" height="22" hidden></canvas>
+        <select id="space-mode" aria-label="How effects are laid over the lights" hidden>
+          <option value="3d">In 3D</option>
+          <option value="view">Flat, as seen from here</option>
+        </select>
+      </div>
+      <div class="row">
+        <label class="grow" title="Which way is up for the effects, from this viewpoint. Double-tap to set it straight.">Turn <input id="roll" type="range" min="-180" max="180" step="1" value="0"></label>
+      </div>
+      <p id="music-status" hidden></p>
+      <p id="space-status"></p>
+      <div class="row">
+        <label class="grow">Brightness <input id="brightness" type="range" min="5" max="100" value="100"></label>
+      </div>
+      <p id="draw-status"></p>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

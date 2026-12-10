@@ -1,0 +1,343 @@
+// Light server: holds the current frame for the light string and fans it out.
+// Every frame goes to the browser simulator (over server-sent events) and, when WLED is set,
+// to real lights through one or more WLED controllers (wled.js).
+//
+//   WLED=192.168.1.50 npm start                       one controller
+//   WLED=192.168.1.50:300,192.168.1.51:200 npm start  two controllers, 300 lights then 200
+
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createWledOutput, readLayout, totalLights } from './wled.js';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC = path.join(ROOT, 'public');
+const THREE_DIR = path.join(ROOT, 'node_modules', 'three');
+const CAL_FILE = process.env.CAL_FILE || path.join(ROOT, 'calibration.json');
+const CERT_DIR = path.join(ROOT, '.cert');
+const PORT = Number(process.env.PORT) || 8080;
+const TLS_PORT = Number(process.env.TLS_PORT) || 8443;
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+};
+const PAGES = { '/': 'index.html', '/sim': 'sim.html' };
+
+// ---- light state ----
+
+const wled = process.env.WLED
+  ? createWledOutput(process.env.WLED, { port: Number(process.env.WLED_PORT) || undefined })
+  : null;
+
+let count = Number(process.env.LEDS) || (wled && totalLights(wled.targets)) || 100;
+// How many lights are on each separate string, in order. STRINGS=50,50,100 sets it for real lights;
+// the simulator sets it for its scenes. It always adds up to `count`.
+let strings = [count];
+let driver = null; // which device is sending frames
+let driverSeen = 0;
+if (process.env.STRINGS) {
+  const list = process.env.STRINGS.split(',').map(Number);
+  if (list.every((n) => Number.isInteger(n) && n > 0)) {
+    strings = list;
+    count = list.reduce((a, b) => a + b, 0);
+  }
+}
+// With one controller and nothing said about the lights, ask the controller how they are set up.
+let asked = null;
+if (wled && wled.targets.length === 1 && wled.targets[0].count === Infinity && !process.env.LEDS && !process.env.STRINGS) {
+  asked = await readLayout(wled.targets[0].host);
+  if (asked) {
+    strings = asked;
+    count = asked.reduce((a, b) => a + b, 0);
+  }
+}
+let frame = warmWhite(count);
+const listeners = new Set();
+
+function warmWhite(n) {
+  const buf = Buffer.alloc(n * 3);
+  for (let i = 0; i < n; i++) buf.set([255, 150, 50], i * 3);
+  return buf;
+}
+
+function emit(res, event, data) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function broadcast(event, data) {
+  for (const res of listeners) emit(res, event, data);
+}
+
+function setFrame(buf) {
+  frame = buf;
+  broadcast('frame', frame.toString('base64'));
+  wled?.send(frame);
+}
+
+function setLayout(n, list) {
+  const resized = n !== count;
+  count = n;
+  strings = list;
+  broadcast('config', { count, strings });
+  if (resized) setFrame(warmWhite(n));
+}
+
+// ---- saved viewpoints ----
+
+function loadViews() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(CAL_FILE, 'utf8'));
+    if (Array.isArray(saved.views)) return saved.views;
+    // A file from before there were several viewpoints holds just one calibration.
+    if (saved.points) return [{ id: 'first', name: 'Viewpoint 1', ...saved }];
+  } catch {}
+  return [];
+}
+
+function saveViews(views) {
+  fs.writeFileSync(CAL_FILE, JSON.stringify({ views }));
+}
+
+// ---- http ----
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new Error('body too large'));
+        req.destroy();
+      } else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function json(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(value));
+}
+
+function sendFile(res, file) {
+  fs.readFile(file, (err, data) => {
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('Not found');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+      'Cache-Control': 'no-store',
+    });
+    res.end(data);
+  });
+}
+
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  const route = `${req.method} ${url.pathname}`;
+
+  if (route === 'GET /api/events') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+    });
+    emit(res, 'config', { count, strings });
+    emit(res, 'frame', frame.toString('base64'));
+    listeners.add(res);
+    req.on('close', () => listeners.delete(res));
+    return;
+  }
+
+  if (route === 'GET /api/config') return json(res, 200, { count, strings });
+
+  if (route === 'POST /api/config') {
+    const body = JSON.parse(await readBody(req, 1e4));
+    // With real lights attached, their number is fixed; the simulator just shows what it can.
+    if (wled) return json(res, 409, { error: 'the number of lights is set by the real lights', count, strings });
+    const n = Number(body.count);
+    if (!Number.isInteger(n) || n < 2 || n > 2048) return json(res, 400, { error: 'count must be 2-2048' });
+    let list = Array.isArray(body.strings) ? body.strings.map(Number) : [n];
+    if (!list.every((v) => Number.isInteger(v) && v > 0) || list.reduce((a, b) => a + b, 0) !== n) list = [n];
+    if (n !== count || list.join() !== strings.join()) setLayout(n, list);
+    return json(res, 200, { count, strings });
+  }
+
+  if (route === 'POST /api/frame') {
+    const body = await readBody(req, 1e5);
+    if (body.length !== count * 3) {
+      return json(res, 400, { error: `expected ${count * 3} bytes, got ${body.length}`, count });
+    }
+    // Only one device drives the lights at a time. A device takes over when its user touches it
+    // or starts a calibration ("x-take"); the others are told to stand down until they are touched.
+    // A driver that has sent nothing for a while has gone away, and anyone may step in.
+    const client = req.headers['x-client'] || 'unknown';
+    if (req.headers['x-take'] || !driver || Date.now() - driverSeen > 10000) driver = client;
+    if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
+    driverSeen = Date.now();
+    setFrame(body);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  // Saved viewpoints: each is one calibration (where every light sits in the camera picture)
+  // taken from one spot, with a name.
+  if (route === 'GET /api/views') return json(res, 200, loadViews());
+
+  if (route === 'POST /api/views') {
+    const body = JSON.parse(await readBody(req, 8e6));
+    const views = loadViews();
+    const view = {
+      id: body.id || crypto.randomBytes(6).toString('hex'),
+      name: String(body.name || 'Viewpoint').slice(0, 60),
+      count: body.count, aspect: body.aspect, points: body.points, pose: body.pose,
+      frames: body.frames, // from a walk-around scan: the lights as seen from other spots along the walk
+      more: body.more, // and from many in-between spots, used to refine the 3D map
+    };
+    const at = views.findIndex((v) => v.id === view.id);
+    if (at >= 0) views[at] = view;
+    else views.push(view);
+    saveViews(views);
+    return json(res, 200, { id: view.id });
+  }
+
+  if (route === 'POST /api/views/rename') {
+    const body = JSON.parse(await readBody(req, 1e4));
+    const views = loadViews();
+    const view = views.find((v) => v.id === body.id);
+    if (!view) return json(res, 404, { error: 'no such viewpoint' });
+    view.name = String(body.name || view.name).slice(0, 60);
+    saveViews(views);
+    return json(res, 200, { ok: true });
+  }
+
+  if (route === 'POST /api/views/delete') {
+    const body = JSON.parse(await readBody(req, 1e4));
+    saveViews(loadViews().filter((v) => v.id !== body.id));
+    return json(res, 200, { ok: true });
+  }
+
+  // A film of a scan, sent by the phone so a scan that went badly can be studied afterwards.
+  const film = req.method === 'POST' && /^\/api\/recording\/(\d+\.(mp4|webm|json))$/.exec(url.pathname);
+  if (film) {
+    const dir = path.join(ROOT, 'recordings');
+    fs.mkdirSync(dir, { recursive: true });
+    const body = await readBody(req, 6e7);
+    fs.writeFileSync(path.join(dir, film[1]), body);
+    console.log('[recording]', film[1], body.length, 'bytes');
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (route === 'POST /api/log') {
+    console.log('[calibration]', (await readBody(req, 1e4)).toString());
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (req.method !== 'GET') {
+    res.writeHead(405);
+    res.end();
+    return;
+  }
+
+  if (url.pathname === '/lab') {
+    res.writeHead(302, { Location: '/?cam=sim' });
+    res.end();
+    return;
+  }
+
+  // /vendor/three/... is served from the installed three.js package, everything else from public/.
+  const vendor = url.pathname.startsWith('/vendor/three/');
+  const base = vendor ? THREE_DIR : PUBLIC;
+  const rel = vendor ? url.pathname.slice('/vendor/three/'.length) : PAGES[url.pathname] || url.pathname.slice(1);
+  const file = path.normalize(path.join(base, rel));
+  if (!file.startsWith(base + path.sep)) {
+    res.writeHead(403);
+    res.end();
+    return;
+  }
+  sendFile(res, file);
+}
+
+function listener(req, res) {
+  handle(req, res).catch((err) => {
+    if (!res.headersSent) json(res, 400, { error: err.message });
+    else res.end();
+  });
+}
+
+// ---- startup ----
+
+function lanAddresses() {
+  return Object.values(os.networkInterfaces())
+    .flat()
+    .filter((a) => a && a.family === 'IPv4' && !a.internal)
+    .map((a) => a.address);
+}
+
+// Phones only allow camera access over https, so make a self-signed certificate once.
+function loadCert(ips) {
+  const keyFile = path.join(CERT_DIR, 'key.pem');
+  const certFile = path.join(CERT_DIR, 'cert.pem');
+  if (!fs.existsSync(keyFile) || !fs.existsSync(certFile)) {
+    fs.mkdirSync(CERT_DIR, { recursive: true });
+    const san = ['DNS:localhost', 'IP:127.0.0.1', ...ips.map((ip) => `IP:${ip}`)].join(',');
+    execFileSync(
+      'openssl',
+      ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
+        '-keyout', keyFile, '-out', certFile,
+        '-subj', '/CN=smartlights', '-addext', `subjectAltName=${san}`],
+      { stdio: 'ignore' },
+    );
+  }
+  return { key: fs.readFileSync(keyFile), cert: fs.readFileSync(certFile) };
+}
+
+setInterval(() => {
+  for (const res of listeners) res.write(': ping\n\n');
+}, 15000);
+
+const ips = lanAddresses();
+
+if (wled) {
+  for (const t of wled.targets) {
+    const last = t.count === Infinity ? 'the last' : t.start + t.count;
+    console.log(`Real lights:      WLED at ${t.host}, lights ${t.start + 1} to ${last}`);
+  }
+  if (asked) console.log(`                  ${count} lights, as set in the controller${strings.length > 1 ? ` (strings of ${strings.join(', ')})` : ''}`);
+  else if (!process.env.LEDS && !process.env.STRINGS && wled.targets.length === 1 && wled.targets[0].count === Infinity) {
+    console.log(`                  The controller did not answer, so assuming ${count} lights. Check the address, or set LEDS=<number>.`);
+  }
+  wled.send(frame);
+}
+
+http.createServer(listener).listen(PORT, () => {
+  console.log(`Simulator:        http://localhost:${PORT}/sim`);
+  console.log(`All in one (lab): http://localhost:${PORT}/lab`);
+});
+
+try {
+  https.createServer(loadCert(ips), listener).listen(TLS_PORT, () => {
+    for (const ip of ips) console.log(`Phone app:        https://${ip}:${TLS_PORT}/`);
+  });
+} catch (err) {
+  console.log(`No https, so phones cannot use the camera (${err.message})`);
+}
