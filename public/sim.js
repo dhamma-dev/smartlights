@@ -776,7 +776,7 @@ renderer.setAnimationLoop((now) => {
     stats.most = Math.sqrt(most);
     calm = most < STILL * STILL ? calm + frames : 0;
   }
-  controls.update();
+  controls.update(sinceDraw); // by the clock, so the walk-around is the same speed on any screen
   const t1 = performance.now();
   draw();
   // How the time goes, for whoever is tuning the simulator: simStats() in the console.
