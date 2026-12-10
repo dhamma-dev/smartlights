@@ -22,7 +22,7 @@
 import * as THREE from 'three';
 
 const REACH = 0.6; // how far, in metres, one bulb's pool of light is followed
-const POOL = 0.0045; // how strongly a bulb lights what is near it
+const POOL = 0.0025; // how strongly a bulb lights what is near it
 
 const PASS_VERTEX = /* glsl */ `
   varying vec2 vUv;
@@ -42,9 +42,9 @@ export function createCamera(renderer) {
   const settings = {
     phone: true, // false: a clean picture, with no grain, smear or drifting exposure
     shutter: 0.014, // seconds the picture is gathered over
-    glare: [0.035, 0.02], // how much of the picture's light the lens spreads, near and wide
-    aim: 0.085, // the average brightness the exposure settles the picture at
-    range: [0.35, 7], // the least and most the exposure can be
+    glare: [0.012, 0.008], // how much of the picture's light the lens spreads, near and wide
+    aim: 0.05, // the average brightness the exposure settles the picture at
+    range: [0.15, 7], // the least and most the exposure can be
     grain: 0.011, // sensor noise at an exposure of 1
     pool: POOL, // how strongly a bulb lights what is near it
     leak: 1, // how much the sensor's colours leak into one another
@@ -203,7 +203,7 @@ export function createCamera(renderer) {
       vec2 off = vUv - 0.5;
       c *= 1.0 - 0.45 * dot(off, off);
       // Each colour of the sensor sees a little of the others: blue most of all leaks into green.
-      c += leak * vec3(0.05 * c.b + 0.02 * c.g, 0.06 * c.r + 0.2 * c.b, 0.035 * c.r + 0.04 * c.g);
+      c += leak * vec3(0.05 * c.b + 0.02 * c.g, 0.09 * c.r + 0.1 * c.b, 0.05 * c.r + 0.04 * c.g); // as measured at the washed-out middles of real red and blue bulbs
       // Grain: coarser than a pixel of this picture, as a phone's is once it has cleaned up.
       if (grain > 0.0) {
         vec2 cell = floor(gl_FragCoord.xy / 3.0);

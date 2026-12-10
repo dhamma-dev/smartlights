@@ -16,10 +16,13 @@ const GRIP = 0.6; // share of sliding speed kept each step while touching someth
 const MAX_MOVE = 0.03; // metres per step
 const STEP_MS = 1000 / 60;
 const OFF_COLOR = new THREE.Color(0x2b3036);
-// How a lit bulb looks. core: how many times brighter than white paper the bulb itself is;
-// halo and glow: how bright and how wide (metres) the glow of its own plastic is;
-// glare: how much of its light the lens smears around it.
-const LOOK = { core: 20, halo: 3, glow: 0.14, glare: 1 };
+// How a lit bulb looks to the camera, set from measurements of real bulbs in the phone's scan
+// films (12 mm bulbs about a metre away: the glow falls to half within 5 mm of the middle, keeps
+// its colour, and only the very middle washes out).
+// size: the bulb's radius, metres. core: how many times brighter than white paper it is.
+// halo and glow: how bright and how wide (metres) the soft glow around it is.
+// glare and glarePx: how much of its light the lens smears, and how far (share of the picture's height).
+const LOOK = { size: 0.0025, core: 10, halo: 3.5, glow: 0.11, glare: 0.05, glarePx: 0.03 };
 window.simLook = LOOK; // for tuning from the console
 const WHITE = new THREE.Color(0xffffff);
 
@@ -319,6 +322,23 @@ function glowTexture() {
   return new THREE.CanvasTexture(c);
 }
 const GLOW = glowTexture();
+// The glow of a real bulb, as measured: strongest at the middle and fading evenly, halving about
+// every sixth of the way out.
+function bodyTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  const edge = Math.exp(-1 / 0.26);
+  for (let k = 0; k <= 16; k++) {
+    const v = (Math.exp(-k / 16 / 0.26) - edge) / (1 - edge);
+    grad.addColorStop(k / 16, `rgba(255,255,255,${v.toFixed(4)})`);
+  }
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
+const BODY = bodyTexture();
 
 function emptyGroup(group) {
   for (const child of [...group.children]) {
@@ -643,8 +663,13 @@ function draw() {
   let pinned = 0;
   lights.n = 0;
   const halo = real() ? LOOK.halo : 1;
+  const girth = real() ? LOOK.size / 0.018 : 1;
+  glareMaterial.uniforms.px.value = canvas.height * LOOK.glarePx;
   glareMaterial.uniforms.gain.value = LOOK.glare / LOOK.halo; // the glare shares the halo's colours
-  if (string.children[2]) string.children[2].material.size = real() ? LOOK.glow : 0.32;
+  if (string.children[2]) {
+    string.children[2].material.size = real() ? LOOK.glow : 0.32;
+    string.children[2].material.map = real() ? BODY : GLOW;
+  }
   if (string.children[4]) string.children[4].visible = real();
   if (mirror) mirror.visible = real() && hasWall;
   nodes.forEach((node, i) => {
@@ -659,7 +684,7 @@ function draw() {
     // An LED's light is in step with the number it is sent: half the number, half the light.
     if (real()) color.setRGB(r / 255, g / 255, b / 255);
     else color.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
-    bulbs.setMatrixAt(node.led, matrix.makeTranslation(x, y, z));
+    bulbs.setMatrixAt(node.led, matrix.makeScale(girth, girth, girth).setPosition(x, y, z));
     glowAt.setXYZ(node.led, x, y, z);
     glowColor.setXYZ(node.led, color.r * halo, color.g * halo, color.b * halo);
     if (lit) {
@@ -774,7 +799,6 @@ new ResizeObserver(() => {
   if (!w || !h) return;
   renderer.setSize(w, h, false);
   eye?.setSize(canvas.width, canvas.height);
-  glareMaterial.uniforms.px.value = canvas.height * 0.075;
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
 }).observe(wrap);
