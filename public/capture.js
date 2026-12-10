@@ -164,7 +164,8 @@ export async function capture({ video, count, space, sendFrame, save, onStatus, 
     cam.photos(true);
     if (!named) return report.starts.push('no codes read'), false;
     const pixels = new Map([...named].map(([i, p]) => [i, { x: p.x * W, y: p.y * H }]));
-    const ok = !!tracker.start(pixels);
+    const now = await cam.frame();
+    const ok = !!tracker.start(pixels, findSpots(now.px, W, H, Math.min(4, dotReach(now.px, W, H))));
     report.starts.push(`${named.size} read, ${tracker.why()}`);
     return ok;
   }

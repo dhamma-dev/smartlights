@@ -107,6 +107,7 @@ export function createTracker({ points, sure, focal, W, H }) {
   points.forEach((p, i) => p && (!sure || sure[i]) && lights.push(i));
   let cam = null;
   let why = ''; // what the last call made of it, for the report
+  let tried = []; // the cameras place() considered
   let fresh = false; // just found from the blink codes, so only roughly right
 
   const seenAt = (pose) => {
@@ -141,7 +142,95 @@ export function createTracker({ points, sure, focal, W, H }) {
   // The blink codes are read over a few seconds with the phone held by hand, so the places they
   // give are several pixels out: the camera found from them is rough, and only has to be near
   // enough for the steady lights to be picked up, which then place it exactly.
-  function start(named) {
+  // `spots`, when given, are the bright spots of a picture taken right after the codes were read,
+  // with the lights steady. The rough camera says where every mapped light should be; each is
+  // pinned to the spot found there, which is exact where a code's reading is rough, and the
+  // camera is found again from those.
+  // How far the whole picture has slid from where the lights were expected, in focal lengths.
+  // Every light votes for the slide to each spot near it; the true slide gets a vote from nearly
+  // every light, any other only by chance. (Taking each light's nearest spot instead goes wrong
+  // once the slide is about half the gap between lights.)
+  function slideOf(expected, dots, reach) {
+    const cell = 2 * unit * (Math.max(W, H) / 640);
+    const span = Math.ceil(reach / cell);
+    const size = span * 2 + 1;
+    const votes = new Float32Array(size * size);
+    for (const e of expected) {
+      for (const d of dots) {
+        const dx = d.x - e.x;
+        const dy = d.y - e.y;
+        if (Math.abs(dx) >= reach || Math.abs(dy) >= reach) continue;
+        // Shared between the four cells around it, so a slide on a cell's edge is not split.
+        const fx = dx / cell + span - 0.5;
+        const fy = dy / cell + span - 0.5;
+        const ix = Math.floor(fx);
+        const iy = Math.floor(fy);
+        for (const [ox, oy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+          const x = ix + ox;
+          const y = iy + oy;
+          if (x < 0 || y < 0 || x >= size || y >= size) continue;
+          votes[y * size + x] += (ox ? fx - ix : 1 - fx + ix) * (oy ? fy - iy : 1 - fy + iy);
+        }
+      }
+    }
+    let top = 0;
+    for (let i = 1; i < votes.length; i++) if (votes[i] > votes[top]) top = i;
+    const guess = [((top % size) - span + 0.5) * cell, (Math.floor(top / size) - span + 0.5) * cell];
+    // Exactly: the middle of the pairs that agree with that.
+    const close = pair(expected, dots, guess, cell * 1.5);
+    if (close.length < 6) return { shift: guess, votes: votes[top] };
+    return { shift: [median(close.map((m) => m.x - m.ex)), median(close.map((m) => m.y - m.ey))], votes: votes[top] };
+  }
+
+  function start(named, spots = null) {
+    const rough = place(named, Math.max(W, H) / 50);
+    if (!rough || !spots) return rough;
+    const said = why;
+    // Lights strung evenly round a tree look much the same slid one turn along, so the rough
+    // readings can favour a camera that is wrong. The few best rough cameras are each put to the
+    // steady lights, and the one those bear out is kept.
+    const centreOf = ({ R, t }) => [0, 1, 2].map((k) => -(R[0][k] * t[0] + R[1][k] * t[1] + R[2][k] * t[2]));
+    const options = [{ pose: rough, n: Infinity }];
+    for (const c of tried.sort((a, b) => b.n - a.n)) {
+      if (options.length >= 6) break;
+      const at = centreOf(c.pose);
+      const reach = Math.hypot(...at) * 0.03;
+      if (options.every((o) => Math.hypot(...centreOf(o.pose).map((v, k) => v - at[k])) > reach)) options.push(c);
+    }
+    const dots = spots.map((b) => ({ x: ux(b.x), y: uy(b.y) }));
+    const px = Math.max(W, H) / 640; // gates below are in pixels of a 640 picture
+    let won = null;
+    for (const option of options) {
+      // Close in on the steady spots: pair each light with the spot where it should be, fit,
+      // and pair again more strictly.
+      let pose = option.pose;
+      const slide = slideOf(seenAt(pose), dots, 40 * px * unit);
+      if (slide.votes < 8) continue;
+      const turn = turnOf([-slide.shift[1], slide.shift[0], 0]);
+      pose = { R: times(turn, pose.R), t: apply(turn, pose.t) };
+      let matches = [];
+      for (const gate of [10, 7, 5, 4]) {
+        matches = pair(seenAt(pose), dots, [0, 0], gate * px * unit);
+        if (matches.length < 12) break;
+        pose = refine(pose, matches, (gate / 2) * px * unit, 4);
+      }
+      if (matches.length < 12) continue;
+      const agreed = matches.filter(({ X, x, y }) => {
+        const q = apply(pose.R, X).map((v, k) => v + pose.t[k]);
+        return Math.hypot(q[0] / q[2] - x, q[1] / q[2] - y) < 2 * px * unit;
+      }).length;
+      const inView = seenAt(pose).filter((e) => Math.abs(e.x) < (W / 2) * unit && Math.abs(e.y) < (H / 2) * unit).length;
+      // Borne out: most of the lights that should be in the picture have a spot right on them.
+      if (agreed >= Math.max(12, inView * 0.5) && (!won || agreed > won.agreed)) won = { pose, agreed, of: inView };
+    }
+    why = `${said}; ${options.length} tried, ${won ? `${won.agreed} of ${won.of} in view have a spot on them` : 'none borne out'}`;
+    // If the steady lights bear none of them out, the caller has the codes read again.
+    cam = won ? won.pose : null;
+    fresh = false;
+    return cam;
+  }
+  // near: pixels, how far out a light may be and still count as agreeing.
+  function place(named, near, share = 0.4) {
     const pairs = [];
     for (const [i, p] of named) if (points[i] && (!sure || sure[i])) pairs.push({ X: points[i], x: ux(p.x), y: uy(p.y) });
     if (pairs.length < 10) return (why = `start: only ${pairs.length} named lights are on the map`), null;
@@ -149,8 +238,8 @@ export function createTracker({ points, sure, focal, W, H }) {
       const p = apply(pose.R, X).map((v, k) => v + pose.t[k]);
       return p[2] > 0.05 ? Math.hypot(p[0] / p[2] - x, p[1] / p[2] - y) / unit : Infinity;
     };
-    const near = Math.max(W, H) / 50; // pixels: how far out a light may be and still count as agreeing
     let best = null;
+    tried = [];
     let seed = 12345;
     const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
     // Rough places make a camera fitted to a handful of lights wild, so most tries take many
@@ -163,17 +252,18 @@ export function createTracker({ points, sure, focal, W, H }) {
       if (!pose) continue;
       for (const soft of [4, 2, 1]) pose = refine(pose, pairs, soft * near * unit, 3);
       const agree = pairs.filter((p) => miss(pose, p) < near);
+      tried.push({ pose, n: agree.length });
       if (!best || agree.length > best.agree.length) best = { pose, agree };
-      if (best.agree.length > pairs.length * 0.8) break;
+      if (near < 4 && best.agree.length > pairs.length * 0.8) break;
     }
-    why = `start: ${best?.agree.length || 0} of ${pairs.length} agree`;
-    if (!best || best.agree.length < Math.max(10, pairs.length * 0.4)) return null;
+    why = `start: ${best?.agree.length || 0} of ${pairs.length} agree within ${near.toFixed(0)}`;
+    if (!best || best.agree.length < Math.max(10, pairs.length * share)) return null;
     let pose = refine(best.pose, best.agree, near * unit, 8);
     const agree = pairs.filter((p) => miss(pose, p) < near);
-    if (agree.length < Math.max(10, pairs.length * 0.4)) return null;
+    if (agree.length < Math.max(10, pairs.length * share)) return null;
     pose = refine(pose, agree, (near / 2) * unit, 6);
     cam = pose;
-    fresh = true;
+    fresh = near > 4;
     return cam;
   }
 
@@ -182,11 +272,15 @@ export function createTracker({ points, sure, focal, W, H }) {
     const dots = blobs.map((b) => ({ x: ux(b.x), y: uy(b.y) }));
     let expected = seenAt(cam);
     // How far the whole picture has slid since the last pose (the camera turning does this).
-    const loose = pair(expected, dots, [0, 0], 40 * unit);
-    if (loose.length < 8) return (why = `few near: ${loose.length} of ${expected.length}, ${dots.length} spots`), null;
-    const shift = [median(loose.map((m) => m.x - m.ex)), median(loose.map((m) => m.y - m.ey))];
-    let pose = cam;
-    let matches = pair(expected, dots, shift, 14 * unit);
+    const slide = slideOf(expected, dots, 40 * unit * (Math.max(W, H) / 640));
+    if (slide.votes < 6) return (why = `few near: ${slide.votes.toFixed(0)} of ${expected.length}, ${dots.length} spots`), null;
+    const shift = slide.shift;
+    // Take the slide up as a turn of the camera, which is what it nearly always is, so the
+    // fitting below starts close and does not have to drag every light the same long way.
+    const turn = turnOf([-shift[1], shift[0], 0]);
+    let pose = { R: times(turn, cam.R), t: apply(turn, cam.t) };
+    expected = seenAt(pose);
+    let matches = pair(expected, dots, [0, 0], 14 * unit);
     if (matches.length < 8) return (why = `few paired: ${matches.length}`), null;
     if (fresh) {
       // From a rough start: close in gently, re-pairing as it goes.
@@ -196,7 +290,8 @@ export function createTracker({ points, sure, focal, W, H }) {
         if (matches.length < 8) return (why = `few paired: ${matches.length}`), null;
       }
     }
-    pose = refine(pose, matches, 2.5 * unit);
+    pose = refine(pose, matches, 6 * unit, 3);
+    pose = refine(pose, matches, 2.5 * unit, 4);
     // Again, now that the pose is close: tighter, so a light's neighbour is not taken for it.
     for (let again = 0; again < 2; again++) {
       expected = seenAt(pose);
