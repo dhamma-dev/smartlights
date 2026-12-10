@@ -245,6 +245,18 @@ async function handle(req, res) {
     return;
   }
 
+  // A capture of the room: photographs with the camera position of each (public/capture.js).
+  const shot = req.method === 'POST' && /^\/api\/capture\/(\d+)\/(\d{4}\.jpg|transforms\.json|lights\.json)$/.exec(url.pathname);
+  if (shot) {
+    const dir = path.join(ROOT, 'captures', shot[1], shot[2].endsWith('.jpg') ? 'images' : '');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, shot[2]), await readBody(req, 3e7));
+    if (shot[2] === 'transforms.json') console.log('[capture]', path.join('captures', shot[1]));
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
   if (route === 'POST /api/log') {
     console.log('[calibration]', (await readBody(req, 1e4)).toString());
     res.writeHead(204);

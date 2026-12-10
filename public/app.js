@@ -9,6 +9,7 @@ import { createEngine, PALETTES, buildPalette, brushStops } from './fx-core.js';
 import { EFFECTS, GROUPS } from './fx-library.js';
 import { createAudio } from './audio.js';
 import { turn, flatten, pickAngle } from './angle.js';
+import { capture } from './capture.js';
 
 const $ = (s) => document.querySelector(s);
 const LAB = new URLSearchParams(location.search).get('cam') === 'sim';
@@ -156,6 +157,8 @@ function refresh() {
   $('#btn-calibrate').disabled = !video.srcObject || state.busy;
   $('#btn-scan').disabled = !video.srcObject || state.busy;
   $('#btn-scan').hidden = state.scanning;
+  $('#btn-capture').hidden = state.scanning || !state.space || state.space.flat || !state.space.focal;
+  $('#btn-capture').disabled = !video.srcObject || state.busy;
   $('#btn-calibrate').hidden = state.scanning;
   $('#btn-finish').hidden = !state.scanning;
   $('#btn-camera').hidden = !!video.srcObject || state.busy;
@@ -375,6 +378,56 @@ async function runCalibration(walk = false) {
   }
 }
 
+// Photograph the room from all round, with the camera's position known for each photograph
+// from the mapped lights (capture.js). The photographs go to the server's captures folder.
+async function runCapture() {
+  abort = new AbortController();
+  state.busy = true;
+  state.scanning = true;
+  simCamera()?.only?.(true);
+  state.preview = [];
+  refresh();
+  const report = { agent: navigator.userAgent };
+  const awake = await navigator.wakeLock?.request('screen').catch(() => null);
+  leftMidRun = false;
+  const id = Date.now();
+  try {
+    await ensureCamera();
+    const result = await capture({
+      video, count: state.count, space: state.space, sendFrame, report,
+      signal: abort.signal,
+      until: new Promise((done) => (finishWalk = done)),
+      truth: LAB ? () => simCamera()?.get() : null,
+      onStatus: say,
+      async save(name, body) {
+        const res = await fetch(`/api/capture/${id}/${name}`, { method: 'POST', body });
+        if (!res.ok) throw new Error('The photographs could not be saved on the computer.');
+      },
+      onProgress(now) {
+        state.preview = now.points;
+        $('#progress').value = Math.min(1, now.photos / 150);
+        drawOverlay();
+      },
+    });
+    say(`Kept ${result.photos} photographs of the room, each with its camera position. They are in the folder captures/${id} on the computer.`);
+  } catch (err) {
+    report.error = err.message;
+    say(leftMidRun ? 'The phone went to sleep or the page was left, so the capture was stopped. Start it again.' : err.message);
+  } finally {
+    sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
+    fetch('/api/log', { method: 'POST', body: JSON.stringify(report) }).catch(() => {});
+    state.busy = false;
+    simCamera()?.only?.(false);
+    simCamera()?.walk?.(false);
+    state.scanning = false;
+    $('#progress').value = 0;
+    awake?.release().catch(() => {});
+    state.dirty = true;
+    refresh();
+    await restartCamera();
+  }
+}
+
 // ---- viewpoints ----
 
 const simCamera = () => (LAB ? $('#simframe').contentWindow?.simCamera : null);
@@ -422,6 +475,7 @@ function updateSpace() {
     stale = true;
     $('#space-mode').hidden = !space || space.flat;
     $('#view-angle').hidden = !space || space.flat;
+    refresh();
     if (space && !space.flat) refreshAngles(space);
   };
   // Viewpoints chosen by turning the model (angle.js) are made from the map, not evidence for it.
@@ -854,6 +908,7 @@ $('#btn-camera').onclick = async () => {
 };
 $('#btn-calibrate').onclick = () => runCalibration(false);
 $('#btn-scan').onclick = () => runCalibration(true);
+$('#btn-capture').onclick = () => runCapture();
 $('#btn-finish').onclick = () => finishWalk?.();
 $('#btn-cancel').onclick = () => abort?.abort();
 
