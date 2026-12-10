@@ -136,7 +136,7 @@ export async function capture({ video, count, space, sendFrame, save, onStatus, 
   const cam = makeCamera(video);
   const { W, H } = cam;
   const tracker = createTracker({ points: space.points, sure: space.sure, focal: space.focal, W, H });
-  Object.assign(report, { capture: true, video: cam.size, count, located: space.located, focal: space.focal, blinks: 0, lost: 0, errors: [] });
+  Object.assign(report, { capture: true, video: cam.size, count, located: space.located, focal: space.focal, blinks: 0, lost: 0, errors: [], starts: [], tracked: 0, missed: 0, misses: [] });
   const check = () => {
     if (signal?.aborted) throw new Error('Capture cancelled');
   };
@@ -161,9 +161,11 @@ export async function capture({ video, count, space, sendFrame, save, onStatus, 
     await sendFrame(steady);
     await sleep(250);
     cam.photos(true);
-    if (!named) return false;
+    if (!named) return report.starts.push('no codes read'), false;
     const pixels = new Map([...named].map(([i, p]) => [i, { x: p.x * W, y: p.y * H }]));
-    return !!tracker.start(pixels);
+    const ok = !!tracker.start(pixels);
+    report.starts.push(`${named.size} read, ${tracker.why()}`);
+    return ok;
   }
 
   const kept = []; // { centre, forward, table, truth }
@@ -198,6 +200,8 @@ export async function capture({ video, count, space, sendFrame, save, onStatus, 
     if (pictures++ % 60 === 0) reach = Math.min(4, dotReach(f.px, W, H));
     const got = tracker.frame(findSpots(f.px, W, H, reach));
     if (!got) {
+      report.missed++;
+      if (report.misses.length < 12 && report.missed % 10 === 1) report.misses.push(tracker.why());
       lostSince ||= f.t;
       if (f.t - lostSince > LOST) {
         report.lost++;
@@ -206,10 +210,11 @@ export async function capture({ video, count, space, sendFrame, save, onStatus, 
       continue;
     }
     lostSince = 0;
+    report.tracked++;
     const table = poseTable(got.cam);
     const centre = [table[0][3], table[1][3], table[2][3]];
     const forward = [-table[0][2], -table[1][2], -table[2][2]];
-    const fresh = got.moved < SHARP && got.error < 1.5 && isNew(centre, forward);
+    const fresh = got.moved < SHARP && got.error < 3 && isNew(centre, forward);
     if (fresh) {
       const name = `${String(kept.length + 1).padStart(4, '0')}.jpg`;
       kept.push({ name, centre, forward, table, truth: truth?.() });

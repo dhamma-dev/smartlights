@@ -14,7 +14,7 @@
 //                 y down, z forwards, in the map's own units
 // A pose is trusted only when plenty of lights land where the map says they should.
 
-import { placeCameraCarefully } from './space.js';
+import { placeCamera } from './space.js';
 
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const apply = (R, v) => [R[0][0] * v[0] + R[0][1] * v[1] + R[0][2] * v[2], R[1][0] * v[0] + R[1][1] * v[1] + R[1][2] * v[2], R[2][0] * v[0] + R[2][1] * v[1] + R[2][2] * v[2]];
@@ -106,6 +106,8 @@ export function createTracker({ points, sure, focal, W, H }) {
   const lights = [];
   points.forEach((p, i) => p && (!sure || sure[i]) && lights.push(i));
   let cam = null;
+  let why = ''; // what the last call made of it, for the report
+  let fresh = false; // just found from the blink codes, so only roughly right
 
   const seenAt = (pose) => {
     const at = [];
@@ -136,19 +138,42 @@ export function createTracker({ points, sure, focal, W, H }) {
     return [...taken].map(([k, m]) => ({ light: m.light, X: points[m.light], x: dots[k].x, y: dots[k].y, ex: m.ex, ey: m.ey, dot: k }));
   };
 
+  // The blink codes are read over a few seconds with the phone held by hand, so the places they
+  // give are several pixels out: the camera found from them is rough, and only has to be near
+  // enough for the steady lights to be picked up, which then place it exactly.
   function start(named) {
     const pairs = [];
     for (const [i, p] of named) if (points[i] && (!sure || sure[i])) pairs.push({ X: points[i], x: ux(p.x), y: uy(p.y) });
-    if (pairs.length < 10) return null;
-    const rough = placeCameraCarefully(pairs);
-    if (!rough) return null;
-    const fine = refine(rough, pairs, 3 * unit, 6);
-    const errors = pairs.map(({ X, x, y }) => {
-      const p = apply(fine.R, X).map((v, k) => v + fine.t[k]);
-      return Math.hypot(p[0] / p[2] - x, p[1] / p[2] - y) / unit;
-    });
-    if (median(errors) > 3) return null;
-    cam = fine;
+    if (pairs.length < 10) return (why = `start: only ${pairs.length} named lights are on the map`), null;
+    const miss = (pose, { X, x, y }) => {
+      const p = apply(pose.R, X).map((v, k) => v + pose.t[k]);
+      return p[2] > 0.05 ? Math.hypot(p[0] / p[2] - x, p[1] / p[2] - y) / unit : Infinity;
+    };
+    const near = Math.max(W, H) / 50; // pixels: how far out a light may be and still count as agreeing
+    let best = null;
+    let seed = 12345;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    // Rough places make a camera fitted to a handful of lights wild, so most tries take many
+    // lights at once (all of them first); the small handfuls are for when some are misread.
+    for (let round = 0; round < 200; round++) {
+      const size = round === 0 ? pairs.length : Math.min(pairs.length, round % 3 === 0 ? 8 : round % 3 === 1 ? 16 : 30);
+      const pick = new Set();
+      while (pick.size < size) pick.add(Math.floor(random() * pairs.length));
+      let pose = placeCamera([...pick].map((k) => pairs[k]));
+      if (!pose) continue;
+      for (const soft of [4, 2, 1]) pose = refine(pose, pairs, soft * near * unit, 3);
+      const agree = pairs.filter((p) => miss(pose, p) < near);
+      if (!best || agree.length > best.agree.length) best = { pose, agree };
+      if (best.agree.length > pairs.length * 0.8) break;
+    }
+    why = `start: ${best?.agree.length || 0} of ${pairs.length} agree`;
+    if (!best || best.agree.length < Math.max(10, pairs.length * 0.4)) return null;
+    let pose = refine(best.pose, best.agree, near * unit, 8);
+    const agree = pairs.filter((p) => miss(pose, p) < near);
+    if (agree.length < Math.max(10, pairs.length * 0.4)) return null;
+    pose = refine(pose, agree, (near / 2) * unit, 6);
+    cam = pose;
+    fresh = true;
     return cam;
   }
 
@@ -158,36 +183,47 @@ export function createTracker({ points, sure, focal, W, H }) {
     let expected = seenAt(cam);
     // How far the whole picture has slid since the last pose (the camera turning does this).
     const loose = pair(expected, dots, [0, 0], 40 * unit);
-    if (loose.length < 8) return null;
+    if (loose.length < 8) return (why = `few near: ${loose.length} of ${expected.length}, ${dots.length} spots`), null;
     const shift = [median(loose.map((m) => m.x - m.ex)), median(loose.map((m) => m.y - m.ey))];
     let pose = cam;
     let matches = pair(expected, dots, shift, 14 * unit);
-    if (matches.length < 8) return null;
+    if (matches.length < 8) return (why = `few paired: ${matches.length}`), null;
+    if (fresh) {
+      // From a rough start: close in gently, re-pairing as it goes.
+      for (const soft of [10, 6, 4]) {
+        pose = refine(pose, matches, soft * unit, 4);
+        matches = pair(seenAt(pose), dots, [0, 0], soft * 1.5 * unit);
+        if (matches.length < 8) return (why = `few paired: ${matches.length}`), null;
+      }
+    }
     pose = refine(pose, matches, 2.5 * unit);
     // Again, now that the pose is close: tighter, so a light's neighbour is not taken for it.
     for (let again = 0; again < 2; again++) {
       expected = seenAt(pose);
       matches = pair(expected, dots, [0, 0], (again ? 5 : 8) * unit);
-      if (matches.length < 8) return null;
+      if (matches.length < 8) return (why = `few paired: ${matches.length}`), null;
       pose = refine(pose, matches, 2 * unit, 3);
     }
     const errors = matches.map(({ X, x, y }) => {
       const p = apply(pose.R, X).map((v, k) => v + pose.t[k]);
       return Math.hypot(p[0] / p[2] - x, p[1] / p[2] - y) / unit;
     });
-    const good = errors.filter((e) => e < 3).length;
-    // Trusted when plenty of lights agree, and they are most of what could be paired at all.
-    if (good < 10 || good < matches.length * 0.7 || median(errors) > 2) return null;
+    const good = errors.filter((e) => e < 4).length;
+    // Trusted when plenty of lights agree, and they are most of what could be paired at all. How
+    // closely they agree depends on how good the map is; `error` says, for the caller to judge.
+    if (good < 10 || good < matches.length * 0.6 || median(errors) > 3.5) return (why = `poor fit: ${good} of ${matches.length} good, median ${median(errors).toFixed(1)}`), null;
     cam = pose;
+    fresh = false;
+    why = '';
     return {
       cam,
-      matched: matches.filter((_, k) => errors[k] < 3).map((m) => ({ light: m.light, x: blobs[m.dot].x, y: blobs[m.dot].y })),
+      matched: matches.filter((_, k) => errors[k] < 4).map((m) => ({ light: m.light, x: blobs[m.dot].x, y: blobs[m.dot].y })),
       moved: Math.hypot(shift[0], shift[1]) / unit,
       error: median(errors),
     };
   }
 
-  return { start, frame, pose: () => cam };
+  return { start, frame, pose: () => cam, why: () => why };
 }
 
 // A pose as the 4x4 "camera to world" table that 3D tools expect, with their camera axes
