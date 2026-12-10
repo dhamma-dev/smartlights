@@ -21,8 +21,11 @@ const OFF_COLOR = new THREE.Color(0x2b3036);
 // its colour, and only the very middle washes out).
 // size: the bulb's radius, metres. core: how many times brighter than white paper it is.
 // halo and glow: how bright and how wide (metres) the soft glow around it is.
-// glare and glarePx: how much of its light the lens smears, and how far (share of the picture's height).
-const LOOK = { size: 0.0025, core: 10, halo: 3.5, glow: 0.11, glare: 0.05, glarePx: 0.03 };
+// glare and glarePx: the bulb as a point of light through the lens, which is all that is seen of
+// it from far off: a sharp spot the same size in the picture at any distance, its brightness
+// falling with the square of the distance (so a bulb across a garden still shows, as a real one
+// does). Close up it hides inside the washed-out middle. shine: the same for its reflection in the floor.
+const LOOK = { size: 0.0025, core: 10, halo: 3.5, glow: 0.11, glare: 2.8, glarePx: 0.03, shine: 0.05 };
 window.simLook = LOOK; // for tuning from the console
 const WHITE = new THREE.Color(0xffffff);
 
@@ -307,6 +310,7 @@ const glareMaterial = new THREE.ShaderMaterial({
       gl_FragColor = vec4(vColor * (1.0 - r2) / pow(1.0 + r2 * 260.0, 1.35), 1.0);
     }`,
 });
+const shineMaterial = glareMaterial.clone(); // the reflections in the floor: far fainter
 const lights = { n: 0, at: new Float32Array(0), tint: new Float32Array(0) }; // the lit ones, for the camera
 
 function glowTexture() {
@@ -520,7 +524,7 @@ function build() {
     }),
   );
   const glare = new THREE.Points(glowGeom, glareMaterial);
-  mirror = new THREE.Points(glowGeom, glareMaterial);
+  mirror = new THREE.Points(glowGeom, shineMaterial);
   mirror.scale.y = -1;
   mirror.renderOrder = -2;
   mirror.visible = hasWall;
@@ -664,7 +668,8 @@ function draw() {
   lights.n = 0;
   const halo = real() ? LOOK.halo : 1;
   const girth = real() ? LOOK.size / 0.018 : 1;
-  glareMaterial.uniforms.px.value = canvas.height * LOOK.glarePx;
+  glareMaterial.uniforms.px.value = shineMaterial.uniforms.px.value = canvas.height * LOOK.glarePx;
+  shineMaterial.uniforms.gain.value = LOOK.shine / LOOK.halo;
   glareMaterial.uniforms.gain.value = LOOK.glare / LOOK.halo; // the glare shares the halo's colours
   if (string.children[2]) {
     string.children[2].material.size = real() ? LOOK.glow : 0.32;

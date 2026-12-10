@@ -62,11 +62,13 @@ export async function calibrate(options) {
     onStatus(`Looking closer for ${left.length} lights`);
     for (const half of [0, 1]) {
       const some = left.filter((_, k) => k % 2 === half);
+      const before = seen();
       try {
         await pass(some, 0, 1);
       } catch (err) {
         check();
       }
+      if (seen() === before) break; // nothing in the first half: the rest are hidden, not squished
     }
   }
 
