@@ -2,7 +2,9 @@
 //
 // 1. A fast coded pass over all the lights (coded.js).
 // 2. A second coded pass with only the lights the first one missed, so their found neighbours are
-//    dark and cannot drown them out. Whatever is still missing is treated as hidden from the camera.
+//    dark and cannot drown them out.
+// 2b. If some are still missing, two more passes with every other missing light, so that bulbs
+//    squished together in the picture blink apart. Whatever is still missing is treated as hidden.
 // 3. If the coded passes found hardly anything, the slow one-at-a-time method (sequential.js).
 //
 // `report` is filled in as the run goes, so the caller has the numbers even if the run fails.
@@ -47,6 +49,24 @@ export async function calibrate(options) {
     } catch (err) {
       // If none of the missing lights can be seen at all, they are simply hidden.
       check();
+    }
+  }
+
+  // Bulbs squished together in the picture drown each other out even when they are the only ones
+  // lit. So whatever is still missing is split in two, every other one along the string, and each
+  // half is shown alone: neighbours then never blink at the same time. Only done when the second
+  // pass showed that missing lights can be found (lights that are simply hidden stay hidden).
+  const left = everyone.filter((i) => !points[i].seen);
+  const gained = missing.length - left.length;
+  if ((globalThis.TUNE?.SPLIT ?? true) && left.length >= 2 && left.length <= count * 0.5 && gained > 0) {
+    onStatus(`Looking closer for ${left.length} lights`);
+    for (const half of [0, 1]) {
+      const some = left.filter((_, k) => k % 2 === half);
+      try {
+        await pass(some, 0, 1);
+      } catch (err) {
+        check();
+      }
     }
   }
 
