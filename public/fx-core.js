@@ -201,7 +201,7 @@ export function makeLights({ pos, ok, strings, flat, sure = null }) {
 class Frame {
   // t: seconds since the effect started, already scaled by the speed setting. dt: since last frame.
   // size: the size setting (1 = normal); freq = 1 / size, for patterns that repeat.
-  // a: the music, see audio.js. L: the lights.
+  // a: the music, see audio.js. L: the lights. text: the words typed in, for the word effects.
   use(buf, palette) {
     this.out = buf;
     this.loopLut = palette.loop;
@@ -448,6 +448,7 @@ export function createEngine(effects) {
     frame.size = settings.size;
     frame.freq = 1 / settings.size;
     frame.a = audio;
+    frame.text = settings.text || '';
     inst.draw(frame);
   };
 
@@ -468,7 +469,7 @@ export function createEngine(effects) {
     get effect() {
       return current?.def.id || null;
     },
-    // now: milliseconds. settings: { palette, speed, size, brush }. Returns 3 bytes per light.
+    // now: milliseconds. settings: { palette, speed, size, brush, text }. Returns 3 bytes per light.
     render(now, settings, audio = SILENCE) {
       if (!L) return null;
       const real = last === null ? 0 : Math.min(0.1, Math.max(0, (now - last) / 1000));

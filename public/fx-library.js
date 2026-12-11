@@ -7,10 +7,12 @@
 //   warp      colour that flows and smears, each frame built from the last (MilkDrop's trick)
 //   strings   patterns that run along each string, ignoring where it hangs
 //   sparkle   each light on its own
+//   words     writing, as read from the viewpoint
 //   music     driven by the microphone
 
 import { TAU, clamp01, fract, smooth, noise, fbm, hash, makeGrid } from './fx-core.js';
 import { NEAR } from './shape.js';
+import { line, letters } from './fx-text.js';
 
 export const GROUPS = [
   { id: 'flow', name: 'Flow' },
@@ -19,6 +21,7 @@ export const GROUPS = [
   { id: 'warp', name: 'Warp' },
   { id: 'strings', name: 'Strings' },
   { id: 'sparkle', name: 'Sparkle' },
+  { id: 'words', name: 'Words' },
   { id: 'music', name: 'Music' },
 ];
 
@@ -1021,6 +1024,208 @@ add('sparkle', 'stars', 'Starfield', 'A dark sky with stars that glint now and t
     f.ramp(i, 0.6 + 0.4 * glint, Math.min(1, base + glint));
   }
 }, { palette: 'ice' });
+
+// ====================================================================== words
+//
+// Writing reads from the viewpoint: it stands in the x-y plane and runs straight through the
+// lights front to back. The words come from the box in the app (f.text). Lights are few, so the
+// letters are kept big: mostly one word, or one letter, at a time.
+
+const said = (f) => (f.text || '').trim().replace(/\s+/g, ' ') || 'HELLO';
+
+// The part of the box the lights actually fill.
+const box = (L) => {
+  let l = Infinity;
+  let r = -Infinity;
+  let b = Infinity;
+  let t = -Infinity;
+  for (const i of L.lit) {
+    l = Math.min(l, L.x[i]);
+    r = Math.max(r, L.x[i]);
+    b = Math.min(b, L.y[i]);
+    t = Math.max(t, L.y[i]);
+  }
+  if (!(r > l)) [l, r, b, t] = [-1, 1, -1, 1];
+  return { l, r, b, t, w: Math.max(0.2, r - l), h: Math.max(0.2, t - b), cx: (l + r) / 2, cy: (b + t) / 2 };
+};
+
+const got = [0, 0, 0, 0];
+// Light i with the writing at (u, v) of strip s, in palette colour p. Emoji keep their own colours.
+function ink(f, s, i, u, v, p, gain = 1) {
+  const a = s.at(u, v, got) * gain;
+  if (a < 0.004) return 0;
+  const c = f.col(p);
+  const own = got[3];
+  f.max(i, (c[0] + (got[0] - c[0]) * own) * a, (c[1] + (got[1] - c[1]) * own) * a, (c[2] + (got[2] - c[2]) * own) * a);
+  return a;
+}
+
+// Strip s standing in the middle of the lights, `high` tall. tint(i) picks each light's colour.
+function stand(f, L, B, s, high, tint, gain = 1) {
+  const wide = high * s.aspect;
+  const left = B.cx - wide / 2;
+  const top = B.cy + high / 2;
+  for (const i of L.lit) ink(f, s, i, (L.x[i] - left) / wide, (top - L.y[i]) / high, tint(i), gain);
+}
+
+// As tall as fits both ways.
+const fit = (B, s, f, most = 0.95) => Math.min(B.h, B.w / s.aspect) * Math.min(1, most * f.size);
+const inOut = (p, a = 0.15, b = 0.8) => smooth(0, a, p) * (1 - smooth(b, 1, p));
+
+const marquee = (L) => {
+  const B = box(L);
+  return (f) => {
+    const s = line(said(f));
+    const high = B.h * Math.min(1, 0.75 * f.size);
+    const lap = s.aspect + 1.5; // the words, then a gap, then the words again
+    const gone = f.t * 0.8;
+    const top = B.cy + high / 2;
+    for (const i of L.lit) {
+      let u = (L.x[i] - B.r) / high + gone;
+      if (u < 0) continue; // the first time round, nothing until the words arrive
+      u %= lap;
+      ink(f, s, i, u / s.aspect, (top - L.y[i]) / high, L.x[i] * 0.15 + f.t * 0.05);
+    }
+  };
+};
+add('words', 'marquee', 'Marquee', 'Your words passing across, right to left.', marquee, { words: true });
+
+add('words', 'carousel', 'Carousel', 'Your words wrapped round the lights and turning, to read from any side. Needs the 3D map.', (L) => {
+  if (L.flat) return marquee(L);
+  const B = box(L);
+  const rads = Array.from(L.lit, (i) => L.rad[i]).sort((a, b) => a - b);
+  const far = rads[Math.floor(rads.length * 0.7)] || 0.5; // how far out most of the lights are
+  return (f) => {
+    const s = line(said(f));
+    const high = B.h * Math.min(1, 0.5 * f.size);
+    const lap = s.aspect + 1.2;
+    const round = (TAU * far) / high; // once round, in letter heights
+    // Short words repeat a whole number of times; long ones overlap out of sight at the back.
+    const each = round >= lap ? round / Math.max(1, Math.round(round / lap)) : lap;
+    const gone = f.t * 0.7;
+    const top = B.cy + high / 2;
+    for (const i of L.lit) {
+      let a = L.ang[i] - Math.PI / 2; // 0 at the front
+      if (a < -Math.PI) a += TAU;
+      let u = (0.5 - a / TAU) * round + gone;
+      u = (u % each) * (lap / each);
+      ink(f, s, i, u / s.aspect, (top - L.y[i]) / high, L.ang[i] / TAU + f.t * 0.04);
+    }
+  };
+}, { words: true });
+
+add('words', 'spell', 'Spell', 'One big letter at a time: the easiest to read on a few lights.', (L) => {
+  const B = box(L);
+  return (f) => {
+    const text = said(f);
+    const all = letters(text);
+    const at = f.t / 0.8;
+    const k = Math.floor(at) % (all.length + 1); // and a pause before starting again
+    if (k >= all.length || all[k] === ' ') return;
+    const s = line(all[k], text);
+    stand(f, L, B, s, fit(B, s, f), (i) => k * 0.13 + L.y[i] * 0.08, inOut(fract(at)));
+  };
+}, { words: true });
+
+add('words', 'words', 'Word by word', 'One word at a time, as big as it fits.', (L) => {
+  const B = box(L);
+  return (f) => {
+    const text = said(f);
+    const all = text.split(' ');
+    const at = f.t / 1.5;
+    const k = Math.floor(at) % all.length;
+    const p = fract(at);
+    const s = line(all[k], text);
+    stand(f, L, B, s, fit(B, s, f) * (0.85 + 0.15 * smooth(0, 0.25, p)), (i) => k * 0.17 + L.x[i] * 0.1, inOut(p, 0.12, 0.85));
+  };
+}, { words: true });
+
+add('words', 'type', 'Typewriter', 'Each word typed out a letter at a time, the newest letter white hot.', (L) => {
+  const B = box(L);
+  const KEY = 0.28; // seconds a letter
+  let k = 0;
+  let since = 0;
+  return (f) => {
+    const text = said(f);
+    const all = text.split(' ');
+    k %= all.length;
+    const count = letters(all[k]).length;
+    since += f.dt;
+    if (since > count * KEY + 1) {
+      since = 0;
+      k = (k + 1) % all.length;
+      return;
+    }
+    const s = line(all[k], text);
+    const shown = Math.min(count, Math.floor(since / KEY) + 1);
+    const high = fit(B, s, f);
+    const wide = high * s.aspect;
+    const left = B.cx - wide / 2;
+    const top = B.cy + high / 2;
+    const fresh = since < count * KEY ? 1 - fract(since / KEY) : 0;
+    const out = since > count * KEY + 0.8 ? 1 - (since - count * KEY - 0.8) / 0.2 : 1;
+    for (const i of L.lit) {
+      const u = (L.x[i] - left) / wide;
+      if (u > s.stops[shown]) continue;
+      const a = ink(f, s, i, u, (top - L.y[i]) / high, k * 0.17 + u * 0.2, out);
+      if (a && fresh && u >= s.stops[shown - 1]) f.white(i, a * fresh * 0.8);
+    }
+  };
+}, { words: true });
+
+add('words', 'zoom', 'Zoom', 'Letters flying out at you one after another.', (L) => {
+  const B = box(L);
+  return (f) => {
+    const text = said(f);
+    const all = letters(text);
+    const at = f.t / 0.9;
+    const k = Math.floor(at) % (all.length + 1);
+    if (k >= all.length || all[k] === ' ') return;
+    const p = fract(at);
+    const s = line(all[k], text);
+    const high = Math.min(B.h, B.w / s.aspect) * f.size * (0.2 + 1.5 * p * p);
+    stand(f, L, B, s, high, (i) => k * 0.13 + L.r3[i] * 0.2 - f.t * 0.3, inOut(p, 0.2, 0.65));
+  };
+}, { words: true });
+
+add('words', 'clock', 'Clock', 'The time of day. (This one ignores your words.)', (L) => {
+  const B = box(L);
+  return (f) => {
+    const now = new Date();
+    const text = `${now.getHours() % 12 || 12}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const s = line(text, '0123456789:');
+    stand(f, L, B, s, fit(B, s, f), (i) => L.x[i] * 0.12 + L.y[i] * 0.08 + f.t * 0.03);
+  };
+}, { words: true });
+
+const MORSE = {
+  a: '.-', b: '-...', c: '-.-.', d: '-..', e: '.', f: '..-.', g: '--.', h: '....', i: '..', j: '.---', k: '-.-', l: '.-..',
+  m: '--', n: '-.', o: '---', p: '.--.', q: '--.-', r: '.-.', s: '...', t: '-', u: '..-', v: '...-', w: '.--', x: '-..-',
+  y: '-.--', z: '--..', 0: '-----', 1: '.----', 2: '..---', 3: '...--', 4: '....-', 5: '.....', 6: '-....', 7: '--...',
+  8: '---..', 9: '----.',
+};
+add('words', 'morse', 'Morse', 'Your words flashed in Morse code on every light at once. Works without a map.', (L) => {
+  let from = null;
+  let beats = [];
+  let level = 0;
+  return (f) => {
+    const text = said(f).toLowerCase();
+    if (text !== from) {
+      // One entry per beat: 1 for on. A dot is one beat, a dash three, with the usual gaps.
+      from = text;
+      beats = [];
+      for (const ch of text) {
+        if (ch === ' ') beats.push(0, 0, 0, 0);
+        for (const mark of MORSE[ch] || '') beats.push(...(mark === '.' ? [1] : [1, 1, 1]), 0);
+        if (MORSE[ch]) beats.push(0, 0);
+      }
+      beats.push(0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    const on = beats[Math.floor(f.t / 0.13) % beats.length];
+    level += (on - level) * Math.min(1, f.dt * 40);
+    for (let i = 0; i < L.n; i++) f.pal(i, L.u[i] * 0.3 + f.t * 0.02, 0.03 + 0.97 * level);
+  };
+}, { words: true });
 
 // ====================================================================== music
 

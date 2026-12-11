@@ -48,6 +48,7 @@ const fx = {
   palette: 'own', // a palette id, 'own' for each effect's own colours, or 'brush' for the brush colour
   speed: 1,
   size: 1,
+  text: 'HELLO', // what the Words effects write
   space: '3d', // '3d', or 'view' to lay effects flat over the lights as seen from the viewpoint
   group: 'flow',
   shuffle: false,
@@ -636,6 +637,7 @@ function showGroup(id) {
   fx.group = id;
   saveFx();
   for (const b of document.querySelectorAll('[data-group]')) b.classList.toggle('open', b.dataset.group === id);
+  $('#words-row').hidden = id !== 'words';
   $('#fx-list').replaceChildren(...EFFECTS.filter((e) => e.group === id).map((e) => {
     const b = document.createElement('button');
     b.textContent = e.name;
@@ -662,7 +664,8 @@ function setShuffle(on) {
 function shuffleOn(t) {
   if (!fx.shuffle || t < nextShuffle) return;
   nextShuffle = t + SHUFFLE_MS;
-  const pool = EFFECTS.filter((e) => e.id !== state.effect && (audio.state.on || !e.music));
+  // (Writing only joins in while the Words group is the one open.)
+  const pool = EFFECTS.filter((e) => e.id !== state.effect && (audio.state.on || !e.music) && (fx.group === 'words' || !e.words));
   setEffect(pool[(Math.random() * pool.length) | 0].id);
 }
 
@@ -844,7 +847,7 @@ function loop(t) {
   shuffleOn(t);
   const heard = audio.read(t);
   if (heard.on) drawMusic(heard);
-  const settings = { palette: fx.palette, speed: fx.speed, size: fx.size, brush: state.color };
+  const settings = { palette: fx.palette, speed: fx.speed, size: fx.size, brush: state.color, text: fx.text };
   const direct = state.effect === 'none' ? null : engine.render(t, settings, heard);
   pctx.clearRect(0, 0, paint.width, paint.height);
   pctx.drawImage(ink, 0, 0);
@@ -972,6 +975,11 @@ const slider = (id, key, range) => {
 };
 slider('#speed', 'speed', 4);
 slider('#scale', 'size', 2.5);
+$('#words').value = fx.text;
+$('#words').oninput = (e) => {
+  fx.text = e.target.value;
+  saveFx();
+};
 $('#shuffle').onclick = () => setShuffle(!fx.shuffle);
 $('#music').onclick = () => setMusic(!audio.state.on);
 $('#space-mode').value = fx.space;
