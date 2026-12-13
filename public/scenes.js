@@ -7,7 +7,7 @@
 //   colliders  solid objects the string can rest on.
 //   decor      things that are only looked at; the string passes through them.
 // A scene may also set `env`: wall and floor colours, `outdoor: true` (night sky, no back wall),
-// `view` (where the camera starts) and `spill` (how strongly the lights light their surroundings, 1 as normal). Shapes sharing a `group` are dragged around together.
+// `view` (where the camera starts), `look` (how the bulbs are drawn, for a scene at another scale) and `spill` (how strongly the lights light their surroundings, 1 as normal). Shapes sharing a `group` are dragged around together.
 
 export const ROOM = { w: 4.4, d: 4 };
 
@@ -86,7 +86,24 @@ const FIRE = 0xff7a2a;
 
 const NIGHT = { outdoor: true, floor: 0x1c2a1c };
 
+// A scene made from a photo (tools/photo-scene.py): the photo with its bulbs painted out stands as
+// a backdrop PHOTO_WIDE metres across, and one of our lights hangs where each bulb was. The lights
+// are fixed, and the scene comes with its viewpoint already saved, since there is nothing to scan:
+// where every light sits in the picture is known from the photo.
+export const PHOTO_WIDE = 6;
+
 export const SCENES = {
+  parliament: {
+    label: 'Parliament, Victoria (photo)',
+    photo: 'scenes/parliament', // .jpg is the backdrop, .json the lights
+    // A model 6 m wide of a building 150 m wide, so the bulbs are drawn small and with no lens glare.
+    env: {
+      outdoor: true, bare: true, view: { fit: [6, 4] },
+      look: { size: 0.0055, glow: 0.075, glare: 0, wash: 0.45 },
+    },
+    make: () => ({ route: [], colliders: [], decor: [] }),
+  },
+
   hooks: {
     label: 'Wall hooks',
     slack: 1.2,

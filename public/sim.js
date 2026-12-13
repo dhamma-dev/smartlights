@@ -3,7 +3,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { SCENES, ROOM } from './scenes.js';
+import { PHOTO_WIDE, SCENES, ROOM } from './scenes.js';
 import { createCamera } from './sim-camera.js';
 
 const SUB = 2; // rope nodes per LED (one LED, then SUB-1 bare wire nodes)
@@ -16,6 +16,7 @@ const GRIP = 0.6; // share of sliding speed kept each step while touching someth
 const MAX_MOVE = 0.03; // metres per step
 const STEP_MS = 1000 / 60;
 const OFF_COLOR = new THREE.Color(0x2b3036);
+const OFF_SCENE = new THREE.Color();
 // How a lit bulb looks to the camera, set from measurements of real bulbs in the phone's scan
 // films (12 mm bulbs about a metre away: the glow falls to half within 5 mm of the middle, keeps
 // its colour, and only the very middle washes out).
@@ -45,6 +46,10 @@ let sizes = []; // lights on each string
 let colliders = [];
 let hasWall = true;
 let view = null; // where this scene's camera starts
+let sceneLook = null; // how this scene's bulbs are drawn, where that differs (env.look)
+let darkSince = null; // when the lights last went fully off
+let idle = null; // the frame showing when a photo scene was entered
+let shot = null; // for a scene made from a photo: { width, height, strings, lights, texture }
 
 // ---- three.js scene ----
 
@@ -56,7 +61,8 @@ const eye = createCamera(renderer);
 window.simEye = eye; // for tuning from the console
 let picture = eye ? localStorage.getItem('sim-camera') || 'phone' : 'plain'; // phone, clean, or plain (drawn as it was before the camera)
 if (eye) eye.settings.phone = picture !== 'clean';
-const real = () => !!eye && picture !== 'plain';
+// (A scene made from a photo has been through a camera already, so it is always drawn plainly.)
+const real = () => !!eye && picture !== 'plain' && !SCENES[sceneKey].photo;
 let roomLight = Number(localStorage.getItem('sim-room')) || 1; // how lit the room is: 1 is dim
 const world = new THREE.Scene();
 world.background = new THREE.Color(0x07090c);
@@ -65,9 +71,15 @@ const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 50);
 const controls = new OrbitControls(camera, canvas);
 controls.maxPolarAngle = Math.PI / 2 - 0.02;
 controls.minDistance = 1.2;
-controls.maxDistance = 9;
+controls.maxDistance = 12;
 
 function resetView() {
+  // A scene may ask for the camera to stand back just far enough to see a width and height.
+  if (view?.fit) {
+    const [w, h] = view.fit;
+    const back = (Math.max(h, w / (wrap.clientWidth / wrap.clientHeight || camera.aspect)) / 2 / Math.tan((camera.fov * Math.PI) / 360)) * 1.02;
+    view = { pos: [0, h / 2, back], target: [0, h / 2, 0], fit: view.fit };
+  }
   camera.position.set(...(view?.pos || [0, 1.5, 5.4]));
   controls.target.set(...(view?.target || [0, 1.1, 0.6]));
   controls.update();
@@ -256,7 +268,9 @@ function setEnv(env = {}) {
   floor.material.transparent = !outdoor && real();
   floor.material.opacity = floor.material.transparent ? 0.9 : 1;
   floor.material.needsUpdate = true;
-  sky.visible = outdoor;
+  sky.visible = outdoor && !env.bare;
+  floor.visible = !env.bare;
+  sceneLook = env.look || null;
   wall.material.color.set(env.wall ?? 0x2c313b);
   floor.material.color.set(env.floor ?? 0x2a2520);
   const back = outdoor ? 0x060a16 : 0x07090c;
@@ -466,7 +480,26 @@ function build() {
   nodes = [];
   sizes = [];
   let led = 0;
-  for (const str of scene.strings || [{ route: scene.route }]) {
+  shot = def.photo ? photos.get(def.photo) || null : null;
+  idle = null;
+  if (shot) {
+    // The photo stands where the back wall would, and a light hangs just in front of it wherever
+    // it showed a bulb.
+    const high = (PHOTO_WIDE * shot.height) / shot.width;
+    const backdrop = new THREE.Mesh(
+      new THREE.PlaneGeometry(PHOTO_WIDE, high),
+      new THREE.MeshBasicMaterial({ map: shot.texture, fog: false }),
+    );
+    backdrop.position.set(0, high / 2, 0);
+    backdrop.userData.shape = { decor: true };
+    props.add(backdrop);
+    for (const [x, y] of shot.lights) {
+      const p = new THREE.Vector3((x / shot.width - 0.5) * PHOTO_WIDE, (1 - y / shot.height) * high, 0.004);
+      nodes.push({ p, q: p.clone(), pinned: true, fixed: true, rest: 0, last: true, led: led++ });
+    }
+    sizes.push(...shot.strings);
+  }
+  for (const str of shot ? [] : scene.strings || [{ route: scene.route }]) {
     const route = str.route.map((r) => ({ ...r, v: new THREE.Vector3(r.x, r.y, r.z) }));
     const cum = [0];
     for (let i = 1; i < route.length; i++) cum.push(cum[i - 1] + route[i].v.distanceTo(route[i - 1].v));
@@ -666,13 +699,25 @@ function draw() {
   const glowColor = glowGeom.attributes.color;
   let pinned = 0;
   lights.n = 0;
-  const halo = real() ? LOOK.halo : 1;
-  const girth = real() ? LOOK.size / 0.018 : 1;
-  glareMaterial.uniforms.px.value = shineMaterial.uniforms.px.value = canvas.height * LOOK.glarePx;
-  shineMaterial.uniforms.gain.value = LOOK.shine / LOOK.halo;
-  glareMaterial.uniforms.gain.value = LOOK.glare / LOOK.halo; // the glare shares the halo's colours
+  const look = sceneLook ? { ...LOOK, ...sceneLook } : LOOK;
+  const halo = real() ? look.halo : 1;
+  const girth = real() || sceneLook ? look.size / 0.018 : 1;
+  const off = sceneLook?.off === undefined ? OFF_COLOR : OFF_SCENE.set(sceneLook.off);
+  glareMaterial.uniforms.px.value = shineMaterial.uniforms.px.value = canvas.height * look.glarePx;
+  shineMaterial.uniforms.gain.value = look.shine / look.halo;
+  glareMaterial.uniforms.gain.value = look.glare / look.halo; // the glare shares the halo's colours
+  // A scene made from a photo shows the colours the photo had until something is first played on
+  // it (the lights it starts with are whatever was left showing), and again once the lights have
+  // been off for a few seconds: long enough that an effect's dark moments do not count.
+  let asShot = false;
+  if (shot) {
+    if (!idle && frame.length === count * 3) idle = frame;
+    if (!frame.every((v) => v <= 4)) darkSince = null;
+    else darkSince ??= performance.now();
+    asShot = frame === idle || (darkSince !== null && performance.now() - darkSince > 5000);
+  }
   if (string.children[2]) {
-    string.children[2].material.size = real() ? LOOK.glow : 0.32;
+    string.children[2].material.size = real() || sceneLook ? look.glow : 0.32;
     string.children[2].material.map = real() ? BODY : GLOW;
   }
   if (string.children[4]) string.children[4].visible = real();
@@ -680,16 +725,19 @@ function draw() {
   nodes.forEach((node, i) => {
     const { x, y, z } = node.p;
     wire.setXYZ(i, x, y, z);
-    if (node.pinned) pin.setXYZ(pinned++, x, y + 0.02, z);
+    if (node.pinned && !node.fixed) pin.setXYZ(pinned++, x, y + 0.02, z);
     if (node.led < 0) return;
-    const r = frame[node.led * 3] || 0;
-    const g = frame[node.led * 3 + 1] || 0;
-    const b = frame[node.led * 3 + 2] || 0;
+    const was = asShot ? shot.lights[node.led] : null;
+    const r = was ? was[2] : frame[node.led * 3] || 0;
+    const g = was ? was[3] : frame[node.led * 3 + 1] || 0;
+    const b = was ? was[4] : frame[node.led * 3 + 2] || 0;
     const lit = Math.max(r, g, b) > 4;
     // An LED's light is in step with the number it is sent: half the number, half the light.
-    if (real()) color.setRGB(r / 255, g / 255, b / 255);
+    if (real() && !was) color.setRGB(r / 255, g / 255, b / 255);
     else color.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
-    bulbs.setMatrixAt(node.led, matrix.makeScale(girth, girth, girth).setPosition(x, y, z));
+    // (In a photo, a bulb that is off is too small to see at all.)
+    const girthNow = shot && !lit ? 0 : girth;
+    bulbs.setMatrixAt(node.led, matrix.makeScale(girthNow, girthNow, girthNow).setPosition(x, y, z));
     glowAt.setXYZ(node.led, x, y, z);
     glowColor.setXYZ(node.led, color.r * halo, color.g * halo, color.b * halo);
     if (lit) {
@@ -699,20 +747,20 @@ function draw() {
     }
     if (real()) {
       // Its real brightness: the camera (sim-camera.js) is what washes its middle out to white.
-      if (lit) color.multiplyScalar(LOOK.core);
-      bulbs.setColorAt(node.led, lit ? color : OFF_COLOR);
+      if (lit) color.multiplyScalar(look.core);
+      bulbs.setColorAt(node.led, lit ? color : off);
       return;
     }
     // A bright bulb looks washed out towards white in its centre, as it does to a real camera;
     // a dim one keeps its own colour. The bulb itself is grey plastic, so a faint light never
     // makes it look darker than a bulb that is off.
     if (lit) {
-      color.lerp(WHITE, 0.5 * (Math.max(r, g, b) / 255) ** 2);
-      color.r = Math.max(color.r, OFF_COLOR.r);
-      color.g = Math.max(color.g, OFF_COLOR.g);
-      color.b = Math.max(color.b, OFF_COLOR.b);
+      color.lerp(WHITE, (look.wash ?? 0.5) * (Math.max(r, g, b) / 255) ** 2);
+      color.r = Math.max(color.r, off.r);
+      color.g = Math.max(color.g, off.g);
+      color.b = Math.max(color.b, off.b);
     }
-    bulbs.setColorAt(node.led, lit ? color : OFF_COLOR);
+    bulbs.setColorAt(node.led, lit ? color : off);
   });
   pinGeom.setDrawRange(0, pinned);
 
@@ -829,6 +877,7 @@ function pick(event) {
   let bestDist = 16;
   const v = new THREE.Vector3();
   for (const node of nodes) {
+    if (node.fixed) continue;
     v.copy(node.p).project(camera);
     if (v.z > 1) continue;
     const dist = Math.hypot(((v.x - pointer.x) * box.width) / 2, ((v.y - pointer.y) * box.height) / 2);
@@ -910,10 +959,28 @@ sceneSelect.value = sceneKey;
 sceneSelect.onchange = () => {
   sceneKey = sceneSelect.value;
   localStorage.setItem('sim-scene', sceneKey);
-  build();
-  announce();
-  resetView();
+  enter();
 };
+
+// A scene made from a photo has that to fetch before it can be built.
+const photos = new Map();
+async function enter() {
+  const def = SCENES[sceneKey];
+  if (def.photo && !photos.has(def.photo)) {
+    summary.textContent = 'Fetching the photo…';
+    const [data, texture] = await Promise.all([
+      fetch(`${def.photo}.json`).then((r) => r.json()),
+      new THREE.TextureLoader().loadAsync(`${def.photo}.jpg`),
+    ]);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = 8;
+    photos.set(def.photo, { ...data, texture });
+    if (SCENES[sceneKey] !== def) return; // another scene was chosen meanwhile
+  }
+  build();
+  resetView();
+  announce();
+}
 
 // Tell the server how many lights this scene has, and where each string ends.
 function announce() {
@@ -922,6 +989,16 @@ function announce() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ count, strings: sizes }),
   })
+    // A photo's lights are already placed: save its viewpoint, so effects can play straight away.
+    .then((res) => (res.ok && shot ? fetch('/api/views', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: `photo-${sceneKey}`, name: 'As photographed', count, aspect: shot.width / shot.height,
+        points: shot.lights.map(([x, y]) => ({ x: x / shot.width, y: y / shot.height, seen: true })),
+        pose: view ? { pos: view.pos, target: view.target } : undefined,
+      }),
+    }) : null))
     // In the lab, tell the app beside us that the set of lights has changed.
     .then(() => window.parent !== window && window.parent.postMessage('lights-changed', location.origin))
     .catch(() => {});
@@ -938,7 +1015,7 @@ densitySelect.onchange = () => {
 
 document.getElementById('rehang').onclick = build;
 document.getElementById('drop').onclick = () => {
-  for (const node of nodes) node.pinned = false;
+  for (const node of nodes) node.pinned = !!node.fixed;
   wake();
 };
 // How lit the room is, and whether the picture is a phone's or a clean one.
@@ -962,9 +1039,10 @@ document.getElementById('view').onclick = resetView;
 
 const events = new EventSource('/api/events');
 events.addEventListener('frame', (e) => {
-  frame = Uint8Array.from(atob(JSON.parse(e.data)), (ch) => ch.charCodeAt(0));
+  const next = Uint8Array.from(atob(JSON.parse(e.data)), (ch) => ch.charCodeAt(0));
+  // (The same picture sent again is still the one that was showing.)
+  if (frame === idle && next.length === frame.length && next.every((v, i) => v === frame[i])) return;
+  frame = next;
 });
 
-build();
-announce();
-resetView();
+enter();

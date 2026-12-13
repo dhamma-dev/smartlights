@@ -132,11 +132,13 @@ function drawOverlay() {
   octx.scale(dpr, dpr);
   const points = state.busy ? state.preview : state.points;
   if (!points) return;
-  octx.lineWidth = 1.5;
+  // With a great many lights the rings would run together, so they shrink.
+  const many = points.length > 600;
+  octx.lineWidth = many ? 1 : 1.5;
   for (const p of points) {
     if (state.busy && !state.scanning && !p.seen) continue;
     octx.beginPath();
-    octx.arc(p.x * w, p.y * h, 4, 0, Math.PI * 2);
+    octx.arc(p.x * w, p.y * h, many ? 1.2 : 4, 0, Math.PI * 2);
     // During a scan: green is mapped, amber is recognised but wants another angle, faint is
     // not yet recognised.
     octx.strokeStyle = p.state === 'done' ? 'rgba(90,230,120,0.95)' : p.state === 'more' ? 'rgba(255,170,60,0.95)' : p.state === 'new' ? 'rgba(255,255,255,0.45)' : p.seen ? 'rgba(255,255,255,0.85)' : 'rgba(255,170,60,0.9)';
@@ -805,7 +807,7 @@ function loop(t) {
     state.points.forEach((p, n) => {
       pctx.fillStyle = `rgb(${direct[n * 3]},${direct[n * 3 + 1]},${direct[n * 3 + 2]})`;
       pctx.beginPath();
-      pctx.arc(p.x * paint.width, p.y * paint.height, 4, 0, Math.PI * 2);
+      pctx.arc(p.x * paint.width, p.y * paint.height, state.points.length > 600 ? 1.5 : 4, 0, Math.PI * 2);
       pctx.fill();
     });
   }
