@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en" data-solo>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Light string simulator</title>
+  <meta name="claude:search" content="A 3D simulator of addressable LED light strings hung in different scenes, including a night photo of a lit-up parliament building and its tree. Pick a scene, then play lighting effects on it: flowing colour, particles, sparkle, and words that scroll or spell out across the lights. A dark page with a large 3D view and a panel of effect buttons beside it. Also a Christmas light or fairy light effect previewer.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600&family=Bricolage+Grotesque:wght@600&display=swap" rel="stylesheet">
+  <style>
+    /* Layout: the scene fills the page like a window at night; controls keep to a strip above it
+       and a panel beside it (below it on a phone). One theme: it is always night here. */
+    :root {
+      color-scheme: dark;
+      --night: #06080d;
+      --panel: #0d1118;
+      --edge: #1e2531;
+      --control: #171d28;
+      --text: #d3d9e2;
+      --quiet: #8590a0;
+      --lit: #ffb45e;
+      --display: 'Bricolage Grotesque', 'Figtree', system-ui, sans-serif;
+      --body: 'Figtree', system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: var(--night); color: var(--text); font: 14px/1.45 var(--body); }
+    body { display: grid; grid-template-columns: minmax(0, 1fr) 300px; grid-template-rows: auto minmax(0, 1fr); }
+    #bar { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 16px;
+      background: var(--panel); border-bottom: 1px solid var(--edge); }
+    h1 { font: 600 17px/1 var(--display); margin: 0 8px 0 0; letter-spacing: 0.01em; }
+    #summary { color: var(--quiet); font-variant-numeric: tabular-nums; }
+    select, button, input[type=text] { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--edge);
+      border-radius: 7px; padding: 6px 10px; }
+    button { cursor: pointer; }
+    button:hover, select:hover { border-color: #33405a; }
+    :focus-visible { outline: 2px solid var(--lit); outline-offset: 1px; }
+    button[aria-pressed=true], button.primary { background: var(--lit); border-color: var(--lit); color: #1c1205; font-weight: 600; }
+    #wrap { min-height: 0; min-width: 0; overflow: hidden; position: relative; }
+    canvas { width: 100%; height: 100%; touch-action: none; cursor: grab; display: block; }
+    #hint { position: absolute; left: 16px; bottom: 12px; right: 16px; margin: 0; color: var(--quiet); font-size: 12.5px;
+      pointer-events: none; text-shadow: 0 1px 3px #000; }
+    #play { background: var(--panel); border-left: 1px solid var(--edge); padding: 16px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 12px; }
+    #play h2 { font: 600 15px/1 var(--display); margin: 0; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    #fx-groups button { border-radius: 999px; padding: 4px 11px; }
+    #fx-groups button[aria-pressed=true] { background: var(--control); color: var(--lit); border-color: var(--lit); font-weight: 500; }
+    #fx-about { margin: 0; color: var(--quiet); min-height: 2.9em; }
+    label { display: flex; flex-direction: column; gap: 4px; color: var(--quiet); font-size: 12.5px; }
+    label select, label input { color: var(--text); font-size: 14px; }
+    input[type=range] { accent-color: var(--lit); width: 100%; }
+    [hidden] { display: none !important; }
+    @media (max-width: 760px) {
+      body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 55%) minmax(0, 1fr); }
+      #play { border-left: 0; border-top: 1px solid var(--edge); }
+      #hint { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <h1>Light string simulator</h1>
+    <select id="scene-select" aria-label="Scene"></select>
+    <select id="density-select" aria-label="How closely the lights are spaced">
+      <option value="0.5">Sparse lights</option>
+      <option value="1">Normal spacing</option>
+      <option value="2">Dense lights</option>
+    </select>
+    <select id="room-select" aria-label="How lit the room is">
+      <option value="0.25">Dark room</option>
+      <option value="1">Dim room</option>
+      <option value="3.5">Lit room</option>
+    </select>
+    <select id="camera-select" aria-label="What kind of picture the camera gives">
+      <option value="phone">Phone camera</option>
+      <option value="clean">Clean picture</option>
+      <option value="plain">Plain picture</option>
+    </select>
+    <button id="rehang">Re-hang</button>
+    <button id="drop">Drop all</button>
+    <button id="view">Reset view</button>
+    <button id="camera-only" aria-pressed="false" title="Drags move the camera only, and never pick up a light or an object">Move camera only</button>
+    <button id="walk" aria-pressed="false" title="Carry the camera slowly round the scene">Walk around</button>
+    <span id="summary"></span>
+  </div>
+  <div id="wrap">
+    <canvas id="scene"></canvas>
+    <p id="hint">Drag to look around · scroll to move in and out · Shift-drag to slide the view · drag a light to hang it somewhere else</p>
+  </div>
+  <aside id="play" aria-label="Effects">
+    <h2>Effects</h2>
+    <div class="chips" id="fx-groups"><button id="fx-off" data-effect="none">Off</button></div>
+    <div class="chips" id="fx-list"></div>
+    <label id="words-row" hidden>Words <input id="words" type="text" maxlength="80" autocomplete="off" placeholder="HELLO"></label>
+    <p id="fx-about"></p>
+    <label>Colours <select id="palette"></select></label>
+    <label>Speed <input id="speed" type="range" min="0" max="100" value="50"></label>
+    <label>Size <input id="scale" type="range" min="0" max="100" value="50"></label>
+  </aside>
+  <script type="importmap">
+    { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/" } }
+  </script>
+  <script type="module" src="sim.js"></script>
+</body>
+</html>
