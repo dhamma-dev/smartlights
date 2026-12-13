@@ -30,6 +30,26 @@ const LOOK = { size: 0.0025, core: 10, halo: 3.5, glow: 0.11, glare: 2.8, glareP
 window.simLook = LOOK; // for tuning from the console
 const WHITE = new THREE.Color(0xffffff);
 
+// On its own (the page says data-solo), with no server and no phone app beside it: the effects
+// are played here instead (sim-play.js), on the lights where they really are.
+const SOLO = 'solo' in document.documentElement.dataset;
+let player = null; // what plays the effects then
+// What is remembered between visits, where the browser allows it.
+const store = {
+  get(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  set(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch { /* not kept, then */ }
+  },
+};
+
 const canvas = document.getElementById('scene');
 const wrap = document.getElementById('wrap');
 const sceneSelect = document.getElementById('scene-select');
@@ -38,9 +58,9 @@ const summary = document.getElementById('summary');
 
 let count = 0;
 let frame = new Uint8Array(0);
-let sceneKey = localStorage.getItem('sim-scene') || 'hooks';
+let sceneKey = store.get('sim-scene') || (SOLO ? 'parliament' : 'hooks');
 if (!SCENES[sceneKey]) sceneKey = 'hooks';
-let density = Number(localStorage.getItem('sim-density')) || 1;
+let density = Number(store.get('sim-density')) || 1;
 let nodes = []; // { p, q (position one step ago), pinned, led, rest (length to the next node), last }
 let sizes = []; // lights on each string
 let colliders = [];
@@ -59,11 +79,11 @@ renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
 // cannot, and the scene is then drawn plainly.
 const eye = createCamera(renderer);
 window.simEye = eye; // for tuning from the console
-let picture = eye ? localStorage.getItem('sim-camera') || 'phone' : 'plain'; // phone, clean, or plain (drawn as it was before the camera)
+let picture = eye ? store.get('sim-camera') || 'phone' : 'plain'; // phone, clean, or plain (drawn as it was before the camera)
 if (eye) eye.settings.phone = picture !== 'clean';
 // (A scene made from a photo has been through a camera already, so it is always drawn plainly.)
 const real = () => !!eye && picture !== 'plain' && !SCENES[sceneKey].photo;
-let roomLight = Number(localStorage.getItem('sim-room')) || 1; // how lit the room is: 1 is dim
+let roomLight = Number(store.get('sim-room')) || 1; // how lit the room is: 1 is dim
 const world = new THREE.Scene();
 world.background = new THREE.Color(0x07090c);
 world.fog = new THREE.Fog(0x07090c, 7, 28);
@@ -711,7 +731,8 @@ function draw() {
   // been off for a few seconds: long enough that an effect's dark moments do not count.
   let asShot = false;
   if (shot) {
-    if (!idle && frame.length === count * 3) idle = frame;
+    if (player) idle = player.off ? frame : null;
+    else if (!idle && frame.length === count * 3) idle = frame;
     if (!frame.every((v) => v <= 4)) darkSince = null;
     else darkSince ??= performance.now();
     asShot = frame === idle || (darkSince !== null && performance.now() - darkSince > 5000);
@@ -802,6 +823,7 @@ const REST = 90; // steps of stillness before the strings are left alone
 const STILL = 4e-5; // metres a step: slower than this everywhere counts as still
 let calm = 0;
 const wake = () => (calm = 0);
+let placed = false; // on its own: the effects have been told where the lights came to rest
 renderer.setAnimationLoop((now) => {
   owed += Math.min(100, now - last);
   last = now;
@@ -823,6 +845,14 @@ renderer.setAnimationLoop((now) => {
     for (const node of nodes) if (!node.pinned) most = Math.max(most, node.p.distanceToSquared(node.q));
     stats.most = Math.sqrt(most);
     calm = most < STILL * STILL ? calm + frames : 0;
+  }
+  if (player) {
+    if (calm < REST) placed = false;
+    else if (!placed) {
+      placed = true;
+      player.place(window.simLights(), sizes);
+    }
+    frame = player.render(now, count);
   }
   controls.update(sinceDraw); // by the clock, so the walk-around is the same speed on any screen
   const t1 = performance.now();
@@ -958,7 +988,7 @@ for (const [key, s] of Object.entries(SCENES)) sceneSelect.add(new Option(s.labe
 sceneSelect.value = sceneKey;
 sceneSelect.onchange = () => {
   sceneKey = sceneSelect.value;
-  localStorage.setItem('sim-scene', sceneKey);
+  store.set('sim-scene', sceneKey);
   enter();
 };
 
@@ -984,6 +1014,11 @@ async function enter() {
 
 // Tell the server how many lights this scene has, and where each string ends.
 function announce() {
+  if (player) {
+    placed = true;
+    player.place(window.simLights(), sizes);
+    return;
+  }
   fetch('/api/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1008,7 +1043,7 @@ densitySelect.value = String(density);
 if (densitySelect.selectedIndex < 0) densitySelect.value = '1';
 densitySelect.onchange = () => {
   density = Number(densitySelect.value);
-  localStorage.setItem('sim-density', density);
+  store.set('sim-density', density);
   build();
   announce();
 };
@@ -1023,7 +1058,7 @@ const roomSelect = document.getElementById('room-select');
 roomSelect.value = String(roomLight);
 roomSelect.onchange = () => {
   roomLight = Number(roomSelect.value);
-  localStorage.setItem('sim-room', roomSelect.value);
+  store.set('sim-room', roomSelect.value);
   setEnv(SCENES[sceneKey].env);
 };
 const cameraSelect = document.getElementById('camera-select');
@@ -1032,12 +1067,13 @@ cameraSelect.disabled = !eye;
 cameraSelect.onchange = () => {
   picture = cameraSelect.value;
   if (eye) eye.settings.phone = picture !== 'clean';
-  localStorage.setItem('sim-camera', picture);
+  store.set('sim-camera', picture);
   setEnv(SCENES[sceneKey].env);
 };
 document.getElementById('view').onclick = resetView;
 
-const events = new EventSource('/api/events');
+if (SOLO) player = (await import('./sim-play.js')).createPlayer();
+const events = SOLO ? new EventTarget() : new EventSource('/api/events');
 events.addEventListener('frame', (e) => {
   const next = Uint8Array.from(atob(JSON.parse(e.data)), (ch) => ch.charCodeAt(0));
   // (The same picture sent again is still the one that was showing.)
