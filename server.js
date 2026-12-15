@@ -78,6 +78,7 @@ function broadcast(event, data) {
   for (const res of listeners) emit(res, event, data);
 }
 
+const arrivals = []; // when the last frames came in (see /api/pace)
 function setFrame(buf) {
   frame = buf;
   broadcast('frame', frame.toString('base64'));
@@ -165,6 +166,17 @@ async function handle(req, res) {
 
   if (route === 'GET /api/config') return json(res, 200, { count, strings });
 
+  // How evenly frames have been arriving from whoever is driving, for chasing choppy lights:
+  // the gaps between the last few hundred, in milliseconds.
+  if (route === 'GET /api/pace') {
+    const gaps = arrivals.slice(1).map((t, i) => t - arrivals[i]).filter((g) => g < 2000).sort((a, b) => a - b);
+    const at = (q) => Math.round(gaps[Math.min(gaps.length - 1, Math.floor(q * gaps.length))] || 0);
+    return json(res, 200, {
+      frames: gaps.length, since: Math.round((performance.now() - (arrivals[0] || 0)) / 1000),
+      median: at(0.5), slow10: at(0.9), slow1: at(0.99), worst: at(1), over60: gaps.filter((g) => g > 60).length,
+    });
+  }
+
   if (route === 'POST /api/config') {
     const body = JSON.parse(await readBody(req, 1e4));
     // With real lights attached, their number is fixed; the simulator just shows what it can.
@@ -189,6 +201,8 @@ async function handle(req, res) {
     if (req.headers['x-take'] || !driver || Date.now() - driverSeen > 10000) driver = client;
     if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
     driverSeen = Date.now();
+    arrivals.push(performance.now());
+    if (arrivals.length > 600) arrivals.shift();
     setFrame(body);
     res.writeHead(204);
     res.end();
