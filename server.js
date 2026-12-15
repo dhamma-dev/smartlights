@@ -14,6 +14,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createWledOutput, readLayout, totalLights } from './wled.js';
+import { createPlayer } from './player.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
@@ -142,8 +143,12 @@ function setFrame(buf) {
   wled?.send(frame);
 }
 
+let playN = 0; // the number on the request that last asked for an effect to be played here
+const player = createPlayer((buf) => setFrame(buf)); // plays effects here, when a phone asks (player.js)
+
 function setLayout(n, list) {
   const resized = n !== count;
+  if (resized) player.forget();
   count = n;
   strings = list;
   broadcast('config', { count, strings });
@@ -255,11 +260,22 @@ async function handle(req, res) {
     // or starts a calibration ("x-take"); the others are told to stand down until they are touched.
     // A driver that has sent nothing for a while has gone away, and anyone may step in.
     const client = req.headers['x-client'] || 'unknown';
-    if (req.headers['x-take'] || !driver || Date.now() - driverSeen > 10000) driver = client;
+    // (While an effect is playing here its phone may be asleep, and is still the one driving.)
+    if (req.headers['x-take'] || !driver || (!player.playing && Date.now() - driverSeen > 10000)) driver = client;
     if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
     driverSeen = Date.now();
     note(pace.arrived, performance.now());
     const made = Number(req.headers['x-t']);
+    if (player.playing) {
+      // A frame sent before the phone asked for an effect to be played here: too late. (Each
+      // thing a phone sends is numbered, "x-n".)
+      if (Number(req.headers['x-n']) < playN) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      player.stop(); // the phone is drawing the frames itself again
+    }
     if (req.headers['x-t'] !== undefined && Number.isFinite(made)) later(body, made, client);
     else {
       clearBeat();
@@ -268,6 +284,23 @@ async function handle(req, res) {
     res.writeHead(204);
     res.end();
     return;
+  }
+
+  // Play an effect here instead of having the phone send every frame: see player.js.
+  if (route === 'GET /api/play') return json(res, 200, { key: player.key, driver });
+  if (route === 'POST /api/play') {
+    const body = JSON.parse(await readBody(req, 8e6));
+    const client = req.headers['x-client'] || 'unknown';
+    if (req.headers['x-take'] || !driver || (!player.playing && Date.now() - driverSeen > 10000)) driver = client;
+    if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
+    driverSeen = Date.now();
+    try {
+      clearBeat();
+      playN = Number(req.headers['x-n']) || 0;
+      return json(res, 200, player.set(body, count));
+    } catch (err) {
+      return json(res, 400, { error: err.message, count });
+    }
   }
 
   // Saved viewpoints: each is one calibration (where every light sits in the camera picture)
