@@ -7,6 +7,7 @@ import { reconstruct } from './space.js';
 import { compare } from './compare.js';
 import { createEngine, PALETTES, buildPalette, brushStops } from './fx-core.js';
 import { EFFECTS, GROUPS } from './fx-library.js';
+import { glyphsFor } from './fx-text.js';
 import { createAudio } from './audio.js';
 import { turn, flatten, pickAngle } from './angle.js';
 
@@ -84,8 +85,9 @@ for (const type of ['pointerdown', 'keydown', 'change']) {
 
 // made: for a frame of an effect, when it was made (performance.now()). The server shows those a
 // fixed moment after they were made, so they come out evenly however unevenly they arrive.
+let sentN = 0; // everything sent to drive the lights is numbered, so the server can tell what came first
 async function sendFrame(buf, made) {
-  const headers = { 'X-Client': me };
+  const headers = { 'X-Client': me, 'X-N': String(++sentN) };
   if (made !== undefined) headers['X-T'] = made.toFixed(1);
   if (take || state.busy) headers['X-Take'] = '1';
   const res = await fetch('/api/frame', { method: 'POST', body: buf, headers });
@@ -703,7 +705,9 @@ function placeLights() {
       pos[i * 3 + 1] = x * s + y * c;
     }
   }
-  engine.setLights({ pos, ok, strings: state.strings, flat: !solid, sure: solid ? state.space.sure : null });
+  placed = { pos, ok, strings: state.strings, flat: !solid, sure: solid ? state.space.sure : null };
+  placedN++;
+  engine.setLights(placed);
 }
 
 // Colour for each light: the average of the picture around the light's position.
@@ -794,6 +798,104 @@ async function push(buf, made = performance.now()) {
   }
 }
 
+// ---- effects played by the server ----
+//
+// An effect's frames are made by the server, next to the lights, where they keep an even beat
+// (player.js). This device says what to play and goes on drawing the same effect for itself, as
+// the dots on screen. Two things stay with this device, which then sends the frames itself:
+// effects driven by the microphone, and a drawing with no effect under it.
+const session = Math.random().toString(36).slice(2);
+const b64 = (bytes) => {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 4096) s += String.fromCharCode(...bytes.subarray(i, i + 4096));
+  return btoa(s);
+};
+let placed = null; // the layout last given to the engine
+let placedN = 0;
+let asked = null; // what the server was last asked to play, and has agreed to
+let asking = false;
+let askedAt = 0;
+let checkedAt = 0;
+let sent = { lights: null, glyphs: null }; // which layout and letters the server already has
+let inkWas = new Uint8Array(0);
+let inkText = null;
+
+function serve(out, cover) {
+  const now = performance.now();
+  // The drawing over the effect: its colour at each light and how solidly it covers it.
+  const drawing = new Uint8Array(cover.length * 4);
+  let any = false;
+  for (let i = 0; i < cover.length; i++) {
+    drawing.set([out[i * 3], out[i * 3 + 1], out[i * 3 + 2], Math.round(cover[i] * 255)], i * 4);
+    if (cover[i] > 0) any = true;
+  }
+  if (drawing.length !== inkWas.length || drawing.some((v, i) => v !== inkWas[i])) {
+    inkWas = drawing;
+    inkText = any ? b64(drawing) : null;
+  }
+  const want = {
+    effect: state.effect,
+    settings: { palette: fx.palette, speed: fx.speed, size: fx.size, brush: state.color, text: fx.text },
+    brightness: state.brightness,
+    lightsKey: `${me}:${session}:${placedN}`,
+    glyphsKey: `${me}:${fx.text}`,
+    ink: inkText,
+  };
+  const wanted = JSON.stringify(want);
+  if (asking) return;
+  if (wanted === asked) {
+    // Now and then, see that the server is still playing it (it may have been restarted).
+    if (now - checkedAt < 4000) return;
+    checkedAt = now;
+    asking = true;
+    getJSON('/api/play').then((there) => {
+      if (there.key !== `${me}:${session}`) asked = null;
+    }).catch(() => {}).finally(() => (asking = false));
+    return;
+  }
+  if (now - askedAt < 100) return; // a slider being dragged: ten changes a second is plenty
+  askedAt = checkedAt = now;
+  asking = true;
+  waiting = null;
+  ask(want, wanted).catch((err) => {
+    asked = null;
+    $('#draw-status').textContent = err.message;
+    if (err.stoodDown) stoodDown = true;
+  }).finally(() => (asking = false));
+}
+
+async function ask(want, wanted) {
+  const full = () => ({
+    ...want, key: `${me}:${session}`,
+    lights: want.lightsKey === sent.lights ? undefined : {
+      pos: b64(new Uint8Array(placed.pos.buffer)), ok: b64(placed.ok), strings: placed.strings, flat: placed.flat, sure: placed.sure,
+    },
+    glyphs: want.glyphsKey === sent.glyphs ? undefined : glyphsFor(fx.text),
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const headers = { 'Content-Type': 'application/json', 'X-Client': me, 'X-N': String(++sentN) };
+    if (take) headers['X-Take'] = '1';
+    const res = await fetch('/api/play', { method: 'POST', headers, body: JSON.stringify(full()) });
+    if (res.status === 423) {
+      const err = new Error('Another device is driving the lights. Tap anywhere here to take over.');
+      err.stoodDown = true;
+      throw err;
+    }
+    if (!res.ok) {
+      await resync();
+      return;
+    }
+    take = false;
+    const { need } = await res.json();
+    if (!need.length) {
+      sent = { lights: want.lightsKey, glyphs: want.glyphsKey };
+      asked = wanted;
+      return;
+    }
+    sent = { lights: null, glyphs: null }; // the server has forgotten them (it was restarted): send all
+  }
+}
+
 let lastSent = 0;
 function loop(t) {
   requestAnimationFrame(loop);
@@ -811,6 +913,7 @@ function loop(t) {
   pctx.clearRect(0, 0, paint.width, paint.height);
   pctx.drawImage(ink, 0, 0);
   const { out, cover } = sample();
+  const inkOnly = direct && !heard.on ? { out: out.slice(), cover } : null;
   if (direct) {
     // The drawing sits on top of the effect wherever there is ink.
     for (let i = 0; i < out.length; i++) out[i] = Math.min(255, direct[i] * (1 - cover[(i / 3) | 0]) + out[i]);
@@ -822,6 +925,11 @@ function loop(t) {
       pctx.fill();
     });
   }
+  if (direct && !heard.on) {
+    serve(inkOnly.out, inkOnly.cover);
+    return;
+  }
+  asked = null; // these frames take the lights back from the server
   if (state.brightness < 1) for (let i = 0; i < out.length; i++) out[i] *= state.brightness;
   push(out);
 }
