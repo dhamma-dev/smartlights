@@ -83,8 +83,11 @@ for (const type of ['pointerdown', 'keydown', 'change']) {
   }, true);
 }
 
-async function sendFrame(buf) {
+// made: for a frame of an effect, when it was made (performance.now()). The server shows those a
+// fixed moment after they were made, so they come out evenly however unevenly they arrive.
+async function sendFrame(buf, made) {
   const headers = { 'X-Client': me };
+  if (made !== undefined) headers['X-T'] = made.toFixed(1);
   if (take || state.busy) headers['X-Take'] = '1';
   const res = await fetch('/api/frame', { method: 'POST', body: buf, headers });
   if (res.ok) take = false;
@@ -814,26 +817,34 @@ async function resync() {
   }
 }
 
-let sending = false;
+// A few frames may be on their way at once, so one slow trip does not hold up the frames behind
+// it. Past that the network is not keeping up, and only the newest frame waits.
+const ABREAST = 4;
+let sending = 0;
 let waiting = null;
-async function push(buf) {
-  if (sending) {
-    waiting = buf;
+let mending = false;
+async function push(buf, made = performance.now()) {
+  if (sending >= ABREAST || mending) {
+    waiting = { buf, made };
     return;
   }
-  sending = true;
+  sending++;
   try {
-    await sendFrame(buf);
+    await sendFrame(buf, made);
   } catch (err) {
     $('#draw-status').textContent = err.message;
     if (err.stoodDown) stoodDown = true;
-    else await resync();
+    else if (!mending) {
+      mending = true;
+      await resync();
+      mending = false;
+    }
   }
-  sending = false;
-  if (waiting) {
+  sending--;
+  if (waiting && !mending) {
     const next = waiting;
     waiting = null;
-    push(next);
+    push(next.buf, next.made);
   }
 }
 

@@ -78,7 +78,64 @@ function broadcast(event, data) {
   for (const res of listeners) emit(res, event, data);
 }
 
-const arrivals = []; // when the last frames came in (see /api/pace)
+// ---- an even beat for the lights ----
+//
+// Frames of an effect come from a phone over Wi-Fi, and Wi-Fi delivers in fits and starts: most
+// frames a thirtieth of a second apart, some a quarter of a second late, with the ones behind
+// them arriving in a bunch. Shown as they arrive, the lights stutter. So each frame says when the
+// phone made it ("x-t", by the phone's own clock), and it is shown a fixed moment after that:
+// late enough that nearly every frame has arrived by its turn, and evenly spaced whatever the
+// network did. Frames with no time (a calibration's flashes, a single picture) are shown at once.
+const HOLD_MS = 150;
+const beat = { client: null, transit: [], queue: [], lastMade: -Infinity, timer: null };
+const pace = { arrived: [], made: [], shown: [] }; // when the last frames came in, were made and were shown (see /api/pace)
+const note = (list, t) => {
+  list.push(t);
+  if (list.length > 600) list.shift();
+};
+
+function clearBeat() {
+  clearTimeout(beat.timer);
+  Object.assign(beat, { transit: [], queue: [], lastMade: -Infinity });
+}
+
+function later(body, made, client) {
+  const now = performance.now();
+  // Another phone, or the same one after a reload (its clock starts again): start afresh.
+  if (client !== beat.client || made < beat.lastMade - 500) {
+    clearBeat();
+    beat.client = client;
+  }
+  note(pace.made, made);
+  // The phone's clock and ours are not the same clock. The quickest any recent frame got here
+  // says how far apart they are (plus the least the trip can take).
+  beat.transit.push([now, now - made]);
+  while (now - beat.transit[0][0] > 5000) beat.transit.shift();
+  let quickest = Infinity;
+  for (const [, trip] of beat.transit) quickest = Math.min(quickest, trip);
+  if (made <= beat.lastMade) return; // something newer is already showing
+  beat.queue.push({ due: made + quickest + HOLD_MS, made, body });
+  beat.queue.sort((a, b) => a.made - b.made);
+  wait();
+}
+
+function wait() {
+  clearTimeout(beat.timer);
+  if (beat.queue.length) beat.timer = setTimeout(show, Math.max(0, beat.queue[0].due - performance.now()));
+}
+
+function show() {
+  const now = performance.now();
+  let next = null;
+  while (beat.queue.length && beat.queue[0].due <= now + 1) next = beat.queue.shift();
+  if (next) {
+    beat.lastMade = next.made;
+    note(pace.shown, now);
+    setFrame(next.body);
+  }
+  wait();
+}
+
 function setFrame(buf) {
   frame = buf;
   broadcast('frame', frame.toString('base64'));
@@ -169,12 +226,12 @@ async function handle(req, res) {
   // How evenly frames have been arriving from whoever is driving, for chasing choppy lights:
   // the gaps between the last few hundred, in milliseconds.
   if (route === 'GET /api/pace') {
-    const gaps = arrivals.slice(1).map((t, i) => t - arrivals[i]).filter((g) => g < 2000).sort((a, b) => a - b);
-    const at = (q) => Math.round(gaps[Math.min(gaps.length - 1, Math.floor(q * gaps.length))] || 0);
-    return json(res, 200, {
-      frames: gaps.length, since: Math.round((performance.now() - (arrivals[0] || 0)) / 1000),
-      median: at(0.5), slow10: at(0.9), slow1: at(0.99), worst: at(1), over60: gaps.filter((g) => g > 60).length,
-    });
+    const sum = (times) => {
+      const gaps = times.slice(1).map((t, i) => t - times[i]).filter((g) => g > 0 && g < 2000).sort((a, b) => a - b);
+      const at = (q) => Math.round(gaps[Math.min(gaps.length - 1, Math.floor(q * gaps.length))] || 0);
+      return { frames: gaps.length, median: at(0.5), slow10: at(0.9), slow1: at(0.99), worst: at(1), over60: gaps.filter((g) => g > 60).length };
+    };
+    return json(res, 200, { made: sum(pace.made), arrived: sum(pace.arrived), shown: sum(pace.shown) });
   }
 
   if (route === 'POST /api/config') {
@@ -201,9 +258,13 @@ async function handle(req, res) {
     if (req.headers['x-take'] || !driver || Date.now() - driverSeen > 10000) driver = client;
     if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
     driverSeen = Date.now();
-    arrivals.push(performance.now());
-    if (arrivals.length > 600) arrivals.shift();
-    setFrame(body);
+    note(pace.arrived, performance.now());
+    const made = Number(req.headers['x-t']);
+    if (req.headers['x-t'] !== undefined && Number.isFinite(made)) later(body, made, client);
+    else {
+      clearBeat();
+      setFrame(body);
+    }
     res.writeHead(204);
     res.end();
     return;
