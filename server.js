@@ -231,7 +231,7 @@ async function handle(req, res) {
       const at = (q) => Math.round(gaps[Math.min(gaps.length - 1, Math.floor(q * gaps.length))] || 0);
       return { frames: gaps.length, median: at(0.5), slow10: at(0.9), slow1: at(0.99), worst: at(1), over60: gaps.filter((g) => g > 60).length };
     };
-    return json(res, 200, { made: sum(pace.made), arrived: sum(pace.arrived), shown: sum(pace.shown) });
+    return json(res, 200, { made: sum([...pace.made].sort((a, b) => a - b)), arrived: sum(pace.arrived), shown: sum(pace.shown) });
   }
 
   if (route === 'POST /api/config') {
