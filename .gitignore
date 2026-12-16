@@ -8,3 +8,5 @@ recordings/*
 .DS_Store
 # Films of the lights from the phone.
 *.MOV
+# What a server was last asked to play, so a restart carries on with it.
+.last-play-*.json

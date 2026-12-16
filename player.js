@@ -21,7 +21,7 @@ const FRAME_MS = 1000 / 30;
 const bytes = (text) => new Uint8Array(Buffer.from(text, 'base64'));
 // A pattern of the morphing effect as a phone sent it, made safe to use.
 const pattern = (p) => ({
-  genes: Array.isArray(p?.genes) ? p.genes.slice(0, 80).map(Number) : [],
+  genes: Array.isArray(p?.genes) ? p.genes.slice(0, 200).map(Number) : [],
   mix: Array.isArray(p?.mix) && p.mix.length ? p.mix.slice(0, 4).map((m) => [String(m?.[0]), Number(m?.[1]) || 0]) : [['rainbow', 1]],
 });
 
@@ -150,7 +150,7 @@ export function createPlayer(show) {
           palette: String(s.palette || 'own'), speed: Number(s.speed) || 1, size: Number(s.size) || 1,
           brush: String(s.brush || '#ffffff'), text: String(s.text || '').slice(0, 80),
           // For the morphing pattern (public/fx-morph.js): its dials, and the palettes it mixes.
-          genes: Array.isArray(s.genes) ? s.genes.slice(0, 80).map(Number) : null,
+          genes: Array.isArray(s.genes) ? s.genes.slice(0, 200).map(Number) : null,
           mix: Array.isArray(s.mix) ? s.mix.slice(0, 4).map((m) => [String(m[0]), Number(m[1]) || 0]) : null,
         },
         brightness: Math.min(1, Math.max(0, Number(body.brightness ?? 1))),
