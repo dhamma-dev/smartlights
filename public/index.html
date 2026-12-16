@@ -15,6 +15,7 @@
       <nav>
         <button data-tab="calibrate">Calibrate</button>
         <button data-tab="draw" disabled>Draw</button>
+        <button data-tab="morph" disabled title="One pattern that turns into another: a map to wander over, and its dials">Morph</button>
       </nav>
     </header>
 
@@ -32,6 +33,7 @@
       <button id="view-delete">Delete</button>
     </div>
 
+    <div id="panel">
     <section class="tab" data-for="calibrate">
       <div class="row">
         <button id="btn-camera" class="primary">Start camera</button>
@@ -73,6 +75,11 @@
         <label class="grow">Words <input id="words" type="text" maxlength="80" autocomplete="off" autocapitalize="characters" placeholder="HELLO"></label>
       </div>
       <p id="fx-about"></p>
+    </section>
+
+    <section class="tab" data-for="morph" id="morph"></section>
+
+    <section class="tab" data-for="draw morph">
       <div class="row">
         <label class="grow">Colours <select id="palette"></select></label>
         <canvas id="palette-bar" width="120" height="14"></canvas>
@@ -100,6 +107,7 @@
       </div>
       <p id="draw-status"></p>
     </section>
+    </div>
   </main>
 
   <script type="module" src="/app.js"></script>

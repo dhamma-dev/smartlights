@@ -13,6 +13,7 @@
 import { TAU, clamp01, fract, smooth, noise, fbm, hash, makeGrid } from './fx-core.js';
 import { NEAR } from './shape.js';
 import { line, letters } from './fx-text.js';
+import { makeMorph } from './fx-morph.js';
 
 export const GROUPS = [
   { id: 'flow', name: 'Flow' },
@@ -54,6 +55,10 @@ function direction(L) {
   const r = Math.sqrt(1 - y * y);
   return [r * Math.cos(a), y, r * Math.sin(a)];
 }
+
+// The one pattern that can turn into another: see fx-morph.js. It has a screen of its own in the
+// app rather than a place in the lists.
+add('morph', 'morph', 'Morph', 'One pattern with many dials, turning smoothly from one effect into another.', makeMorph, { morph: true });
 
 // ======================================================================= flow
 

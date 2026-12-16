@@ -5,9 +5,10 @@ import { calibrate } from './calibrate.js';
 import { scan } from './scan.js';
 import { reconstruct } from './space.js';
 import { compare } from './compare.js';
-import { createEngine, PALETTES, buildPalette, brushStops } from './fx-core.js';
+import { createEngine, PALETTES, buildPalette, brushStops, mixPalettes } from './fx-core.js';
 import { EFFECTS, GROUPS } from './fx-library.js';
 import { glyphsFor } from './fx-text.js';
+import { createMorph } from './morph-ui.js';
 import { createAudio } from './audio.js';
 import { turn, flatten, pickAngle } from './angle.js';
 import { capture } from './capture.js';
@@ -153,6 +154,11 @@ function drawOverlay() {
 }
 
 function setTab(tab) {
+  if (tab === 'morph') {
+    // The Morph screen plays the one morphing pattern, steered from its map.
+    setShuffle(false);
+    if (state.effect !== 'morph') setEffect('morph');
+  }
   state.tab = tab;
   document.body.dataset.tab = tab;
   for (const b of document.querySelectorAll('nav button')) b.classList.toggle('on', b.dataset.tab === tab);
@@ -172,6 +178,7 @@ function refresh() {
   $('#btn-camera').hidden = !!video.srcObject || state.busy;
   $('#btn-cancel').hidden = !state.busy;
   $('nav [data-tab=draw]').disabled = !state.points || state.busy;
+  $('nav [data-tab=morph]').disabled = !state.points || state.busy;
   $('#stage-msg').hidden = !!video.srcObject || !!state.points;
   if (state.points) {
     const hidden = state.points.filter((p) => !p.seen).length;
@@ -631,7 +638,7 @@ function setEffect(name, options) {
   engine.setEffect(state.effect, options);
   for (const b of document.querySelectorAll('[data-effect]')) b.classList.toggle('on', b.dataset.effect === state.effect);
   $('#fx-about').textContent = def ? `${def.name}: ${def.about}` : 'Pick an effect, or just draw.';
-  if (def && def.group !== fx.group && !fx.shuffle) showGroup(def.group);
+  if (def && !def.morph && def.group !== fx.group && !fx.shuffle) showGroup(def.group);
   if (def?.music && !audio.state.on) setMusic(true);
   fx.effect = state.effect;
   saveFx();
@@ -672,7 +679,7 @@ function shuffleOn(t) {
   if (!fx.shuffle || t < nextShuffle) return;
   nextShuffle = t + SHUFFLE_MS;
   // (Writing only joins in while the Words group is the one open.)
-  const pool = EFFECTS.filter((e) => e.id !== state.effect && (audio.state.on || !e.music) && (fx.group === 'words' || !e.words));
+  const pool = EFFECTS.filter((e) => e.id !== state.effect && !e.morph && (audio.state.on || !e.music) && (fx.group === 'words' || !e.words));
   setEffect(pool[(Math.random() * pool.length) | 0].id);
 }
 
@@ -704,7 +711,10 @@ function showPalette() {
   const def = EFFECTS.find((e) => e.id === state.effect);
   const id = fx.palette === 'own' ? def?.palette || 'rainbow' : fx.palette;
   const p = PALETTES.find((q) => q.id === id);
-  const lut = (p ? buildPalette(p.stops, p.loop) : buildPalette(brushStops(state.color), false)).loop;
+  const stops = (q) => buildPalette(q.stops, q.loop);
+  const lut = (def?.morph && fx.palette === 'own'
+    ? mixPalettes(morphNow.mix.map(([name, share]) => [stops(PALETTES.find((q) => q.id === name) || PALETTES[0]), share]))
+    : p ? stops(p) : buildPalette(brushStops(state.color), false)).loop;
   const c = $('#palette-bar');
   const g = c.getContext('2d');
   for (let x = 0; x < c.width; x++) {
@@ -713,6 +723,31 @@ function showPalette() {
     g.fillRect(x, 0, 1, c.height);
   }
 }
+
+// ---- the Morph screen ----
+
+// What the morphing pattern is set to: its dials and the palettes it mixes (fx-morph.js). The
+// screen itself is morph-ui.js; what it wants kept between visits rides along in `fx`.
+let morphNow = { genes: [], mix: [['rainbow', 1]] };
+const morph = createMorph({
+  root: $('#morph'),
+  saved: fx.morph,
+  change(mixed) {
+    const colours = JSON.stringify(mixed.mix) !== JSON.stringify(morphNow.mix);
+    morphNow = mixed;
+    if (colours && state.effect === 'morph') showPalette();
+  },
+  save(kept) {
+    fx.morph = kept;
+    saveFx();
+  },
+});
+morphNow = morph.mixed;
+// What the engine is told, for whichever effect is playing.
+const settingsNow = () => ({
+  palette: fx.palette, speed: fx.speed, size: fx.size, brush: state.color, text: fx.text,
+  ...(state.effect === 'morph' ? { genes: morphNow.genes, mix: morphNow.mix } : null),
+});
 
 // Tell the engine where the lights are: in 3D when the map exists, otherwise laid flat as this
 // viewpoint sees them. Either way they are fitted into a box from -1 to 1.
@@ -889,7 +924,7 @@ function serve(out, cover) {
   }
   const want = {
     effect: state.effect,
-    settings: { palette: fx.palette, speed: fx.speed, size: fx.size, brush: state.color, text: fx.text },
+    settings: settingsNow(),
     brightness: state.brightness,
     lightsKey: `${me}:${session}:${placedN}`,
     glyphsKey: `${me}:${fx.text}`,
@@ -953,7 +988,8 @@ async function ask(want, wanted) {
 let lastSent = 0;
 function loop(t) {
   requestAnimationFrame(loop);
-  if (state.tab !== 'draw' || state.busy || state.picking || !state.points || stoodDown) return;
+  if ((state.tab !== 'draw' && state.tab !== 'morph') || state.busy || state.picking || !state.points || stoodDown) return;
+  if (state.tab === 'morph') morph.tick(t);
   if (t - lastSent < 33 || (state.effect === 'none' && !state.dirty)) return;
   if (state.points.length !== state.count) return;
   lastSent = t;
@@ -962,7 +998,7 @@ function loop(t) {
   shuffleOn(t);
   const heard = audio.read(t);
   if (heard.on) drawMusic(heard);
-  const settings = { palette: fx.palette, speed: fx.speed, size: fx.size, brush: state.color, text: fx.text };
+  const settings = settingsNow();
   const direct = state.effect === 'none' ? null : engine.render(t, settings, heard);
   pctx.clearRect(0, 0, paint.width, paint.height);
   pctx.drawImage(ink, 0, 0);
@@ -1225,14 +1261,14 @@ setShuffle(fx.shuffle);
 // Pick up the effect that was playing last time (not a music one: the microphone needs a tap first).
 const lastEffect = EFFECTS.find((e) => e.id === fx.effect && !e.music)?.id;
 setEffect('none');
-if (LAB) Object.assign(window, { labState: state, labFx: fx, labAudio: audio, labEffects: EFFECTS, labSetEffect: setEffect }); // for poking at from the console
+if (LAB) Object.assign(window, { labState: state, labFx: fx, labAudio: audio, labEffects: EFFECTS, labSetEffect: setEffect, labMorph: morph, labSetTab: setTab }); // for poking at from the console
 await loadViews();
 if (state.views.length) {
   const last = localStorage.getItem('viewpoint');
   useView(state.views.some((v) => v.id === last) ? last : state.views[0].id);
   say('Using a saved viewpoint. Calibrate again if the lights have moved, or from a new spot to add another.');
   if (lastEffect && state.effect === 'none') setEffect(lastEffect, { cut: true });
-  setTab('draw');
+  setTab(lastEffect === 'morph' ? 'morph' : 'draw');
 }
 refresh();
 requestAnimationFrame(loop);

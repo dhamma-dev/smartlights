@@ -10,6 +10,7 @@ body.lab main { overflow-y: auto; border-left: 1px solid #1c2028; }
 #simframe { width: 100%; height: 100%; border: 0; display: block; }
 
 main > * { flex-shrink: 0; }
+#panel { display: flex; flex-direction: column; gap: 10px; }
 main { max-width: 640px; margin: 0 auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
 
 header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -41,10 +42,13 @@ button.primary:disabled { background: #1a1e26; border-color: #2a303b; }
   text-align: center; color: #7d8691; }
 #stage-msg[hidden] { display: none; }
 body[data-tab=draw] #paint { display: block; cursor: crosshair; }
+body[data-tab=morph] #paint { display: block; opacity: 1; pointer-events: none; }
+body[data-tab=morph]:not(.lab) #stage { width: min(100%, calc(22dvh * var(--ar))); }
 
 .tab { display: none; flex-direction: column; gap: 10px; }
-body[data-tab=calibrate] .tab[data-for=calibrate],
-body[data-tab=draw] .tab[data-for=draw] { display: flex; }
+body[data-tab=calibrate] .tab[data-for~=calibrate],
+body[data-tab=draw] .tab[data-for~=draw],
+body[data-tab=morph] .tab[data-for~=morph] { display: flex; }
 
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .grow { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 150px; }
@@ -74,7 +78,7 @@ progress { width: 100%; height: 6px; accent-color: #2f5fd0; }
     width: min(68vw, calc((100dvh - 20px) * var(--ar))); }
   body:not(.lab) header { grid-column: 2; grid-row: 1; }
   body:not(.lab) #views { grid-column: 2; grid-row: 2; }
-  body:not(.lab) .tab { grid-column: 2; grid-row: 3; max-height: 100%; overflow-y: auto; }
+  body:not(.lab) #panel { grid-column: 2; grid-row: 3; max-height: 100%; overflow-y: auto; }
 }
 
 /* With the camera on and nothing below it but a few buttons, the picture takes what room there is. */
@@ -96,6 +100,25 @@ body.busy:not(.lab) .tab[data-for=calibrate] .row { justify-content: center; }
 body.busy:not(.lab) .tab[data-for=calibrate] .row button { padding: 12px 26px; font-size: 16px; border-radius: 999px; }
 body.busy:not(.lab) #save-as { display: none; }
 body.busy:not(.lab) #status { color: #fff; text-align: center; font-size: 16px; text-shadow: 0 1px 3px #000; }
+
+/* The Morph screen (morph-ui.js): the map of patterns, and the dials. */
+#morph-map { width: 100%; max-width: 520px; aspect-ratio: 1; align-self: center; touch-action: none; cursor: grab;
+  border-radius: 12px; border: 1px solid #1c2028;
+  background: radial-gradient(circle at 50% 50%, #151a23, #0d1016 75%); }
+#morph-now { margin: 0; color: #c3cad3; min-height: 1.4em; }
+#morph-hint { margin: 0; color: #7d8691; font-size: 13px; }
+#morph [hidden] { display: none; }
+#morph-genes { display: flex; flex-direction: column; gap: 6px; }
+#morph-genes details { background: #12151b; border: 1px solid #1c2028; border-radius: 10px; padding: 0 10px; }
+#morph-genes summary { padding: 9px 0; cursor: pointer; font-weight: 600; }
+.gene { display: grid; grid-template-columns: 118px 1fr 44px; align-items: center; gap: 2px 8px; padding: 5px 0 7px;
+  border-top: 1px solid #1c2028; }
+.gene .gname { text-align: left; padding: 3px 0; border: 0; background: none; }
+.gene.nudged .gname { color: #8fb0ff; }
+.gene.nudged .gname::after { content: ' \21BA'; }
+.gene input { width: 100%; min-width: 0; }
+.gene output { text-align: right; color: #9aa3ae; font-variant-numeric: tabular-nums; font-size: 13px; }
+.gene small { grid-column: 1 / -1; color: #7d8691; }
 
 /* Choosing a viewing angle by turning a model of the lights (angle.js). */
 .angle-picker { position: fixed; inset: 0; z-index: 20; background: #05070a; display: flex; flex-direction: column; }

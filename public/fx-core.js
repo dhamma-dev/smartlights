@@ -131,7 +131,23 @@ function table(colors, cyclic) {
 export function buildPalette(stops, loop) {
   const colors = stops.map(rgb);
   const round = loop ? colors : [...colors, ...colors.slice(1, -1).reverse()];
-  return { loop: table(round, true), ramp: table(colors, false), colors };
+  return { loop: table(round, true), ramp: table(colors, false), colors, steps: round.length };
+}
+
+// Several palettes stirred together, for a pattern on its way from one to another.
+// parts: [[palette, share], ...], the shares adding up to 1.
+export function mixPalettes(parts) {
+  if (parts.length === 1) return parts[0][0];
+  const most = parts.reduce((a, b) => (b[1] > a[1] ? b : a))[0];
+  const loop = new Float32Array(256 * 3);
+  const ramp = new Float32Array(256 * 3);
+  for (const [p, share] of parts) {
+    for (let i = 0; i < loop.length; i++) {
+      loop[i] += p.loop[i] * share;
+      ramp[i] += p.ramp[i] * share;
+    }
+  }
+  return { loop, ramp, colors: most.colors, steps: most.steps };
 }
 
 // A palette made from one colour: black, the colour, then a pale version of it.
@@ -207,6 +223,7 @@ class Frame {
     this.loopLut = palette.loop;
     this.rampLut = palette.ramp;
     this.colors = palette.colors;
+    this.steps = palette.steps; // how many colours go by in one turn of the cycling palette
   }
 
   // Colour p from the cycling palette (any number; it wraps), at brightness v.
@@ -423,17 +440,30 @@ export function createEngine(effects) {
     return { def, draw: def.make(L), buf: new Float32Array(L.n * 3), t: 0 };
   };
 
-  const paletteFor = (def, settings) => {
-    const id = settings.palette === 'own' || !settings.palette ? def.palette || 'rainbow' : settings.palette;
-    const key = id === 'brush' ? `brush${settings.brush}` : id;
+  const named = (id, brush) => {
+    const key = id === 'brush' ? `brush${brush}` : id;
     if (!palettes.has(key)) {
       const p = PALETTES.find((q) => q.id === id) || PALETTES[0];
-      palettes.set(key, id === 'brush' ? buildPalette(brushStops(settings.brush), false) : buildPalette(p.stops, p.loop));
+      palettes.set(key, id === 'brush' ? buildPalette(brushStops(brush), false) : buildPalette(p.stops, p.loop));
     }
     return palettes.get(key);
   };
+  const mixes = new Map();
+  const paletteFor = (def, settings) => {
+    const own = settings.palette === 'own' || !settings.palette;
+    // The morphing pattern (fx-morph.js) brings its own colours as a mix of palettes.
+    if (own && def.morph && settings.mix?.length) {
+      const key = settings.mix.map(([id, share]) => `${id}${Math.round(share * 64)}`).join();
+      if (!mixes.has(key)) {
+        if (mixes.size > 60) mixes.clear();
+        mixes.set(key, mixPalettes(settings.mix.map(([id, share]) => [named(id), share])));
+      }
+      return mixes.get(key);
+    }
+    return named(own ? def.palette || 'rainbow' : settings.palette, settings.brush);
+  };
 
-  const run = (inst, dt, settings, audio) => {
+  const run = (inst, dt, real, settings, audio) => {
     const { def, buf } = inst;
     // Effects with a `trail` leave what they drew behind, fading; the rest start from black.
     if (def.trail) {
@@ -445,6 +475,8 @@ export function createEngine(effects) {
     frame.L = L;
     frame.t = inst.t;
     frame.dt = dt;
+    frame.real = real; // seconds on the clock since the last frame, whatever the speed setting
+    frame.genes = settings.genes || null; // for the morphing pattern
     frame.size = settings.size;
     frame.freq = 1 / settings.size;
     frame.a = audio;
@@ -478,11 +510,11 @@ export function createEngine(effects) {
       const musical = audio.on && current?.def.group !== 'music';
       const dt = real * settings.speed * (musical ? 0.6 + 1.6 * audio.bass : 1);
       const gain = musical ? 0.5 + 0.5 * Math.max(audio.beat, audio.level) : 1;
-      if (current) run(current, dt, settings, audio);
+      if (current) run(current, dt, real, settings, audio);
       if (previous) {
         fading -= real;
         if (fading <= 0) previous = null;
-        else run(previous, dt, settings, audio);
+        else run(previous, dt, real, settings, audio);
       }
       const mix = previous ? fading / FADE : 0;
       for (let i = 0; i < out.length; i++) {

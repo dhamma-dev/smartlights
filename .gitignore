@@ -8,3 +8,5 @@ captures/
 !recordings/9990001.json
 .claude/settings.local.json
 .DS_Store
+# Films of the lights from the phone.
+*.MOV
