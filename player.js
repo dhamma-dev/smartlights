@@ -77,7 +77,7 @@ export function createPlayer(show) {
     },
     // What is being played, for looking into why something does not look as it should.
     get now() {
-      return playing && { effect: playing.effect, settings: playing.settings, brightness: playing.brightness, drifting: !!walk };
+      return playing && { effect: playing.effect, settings: playing.settings, brightness: playing.brightness, drifting: !!walk, lights: lights?.placed };
     },
     stop,
     // The set of lights changed: what was known about the old set is no use.
@@ -110,7 +110,7 @@ export function createPlayer(show) {
           const pos = new Float32Array(raw.buffer, raw.byteOffset, count * 3);
           const sure = body.lights.sure || null;
           engine.setLights({ pos, ok, strings: body.lights.strings, flat: !!body.lights.flat, sure });
-          lights = { key: body.lightsKey, n: count };
+          lights = { key: body.lightsKey, n: count, placed: { pos: Array.from(pos), ok: Array.from(ok), strings: body.lights.strings, flat: !!body.lights.flat, sure: sure && Array.from(sure) } };
         }
       }
       if (body.glyphsKey !== glyphsKey) {
