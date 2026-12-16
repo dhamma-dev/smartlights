@@ -171,9 +171,9 @@ export const PRESETS = [
   P('rise', 'Rise', 'rainbow', { y: 0.42, speed: 0.25 }, { from: 'rise' }),
   P('spin', 'Spin', 'rainbow', { arms: 1, twist: 0.33, speed: -0.3 }, { from: 'spin' }),
   P('pulse', 'Pulse', 'rainbow', { out: 1.114, shift: -0.25, speed: 0.684, width: 0.73, depth: 0.9, tint: 0.404, cycle: 0.136 }, { from: 'pulse' }),
-  P('slice', 'Slice', 'rainbow', { x: 0.3, y: 0.105, swing: 1, sweep: 0.345, speed: 0.145, turn: 0.0227, width: 0.14, depth: 1, core: 0.8, tint: 0, cycle: 0.05, sizing: -1 }, { from: 'slice' }),
-  P('lighthouse', 'Lighthouse', 'gold', { arms: 1, speed: 0.223, width: 0.16, depth: 0.96, heat: 1, tint: 0, sizing: -1 , cool: 0.45 }, { from: 'lighthouse' }),
-  P('scanner', 'Scanner', 'neon', { x: 0.3, copies: 3, swing: 1, sweep: 0.33, speed: 0.143, width: 0.11, depth: 1, tint: 0, sizing: -1 }, { from: 'scanner' }),
+  P('slice', 'Slice', 'rainbow', { x: 0.3, y: 0.105, swing: 1, sweep: 0.345, speed: 0.144686, turn: 0.0227364, width: 0.14, depth: 1, core: 0.8, tint: 0, cycle: 0.05, sizing: -1 }, { from: 'slice' }),
+  P('lighthouse', 'Lighthouse', 'gold', { arms: 1, speed: 0.222817, width: 0.16, depth: 0.96, heat: 1, tint: 0, sizing: -1 , cool: 0.45 }, { from: 'lighthouse' }),
+  P('scanner', 'Scanner', 'neon', { x: 0.3, copies: 3, swing: 1, sweep: 0.33, speed: 0.143239, width: 0.11, depth: 1, tint: 0, sizing: -1 }, { from: 'scanner' }),
   P('candy', 'Candy cane', 'christmas', { arms: 2, twist: 1.1, speed: 0.3, steps: 1 }, { from: 'candy' }),
   P('vortex', 'Vortex', 'rainbow', { arms: 2, out: -0.8, funnel: 1, y: 0.2, speed: -0.45, middle: 1 }, { from: 'vortex' }),
   P('tunnel', 'Tunnel', 'cyber', { arms: 6, swing: 1, sweep: 0.3, speed: 0.064, width: 0.8, depth: 0.7, tint: 0, hueOut: 1, cycle: -0.45 }, { from: 'tunnel', rough: true }),
@@ -254,7 +254,7 @@ export const PRESETS = [
 
 // ---- the pattern ----
 
-const COPY_SPEED = [1, 0.78, 0.61]; // each copy keeps its own pace, so they never fall into step
+const COPY_SPEED = [1, 0.7778, 0.6111]; // each copy keeps its own pace, so they never fall into step
 const COPY_START = [0, 2, 4];
 const EASE = 0.22; // seconds for the dials to settle on new values, so a change never jumps
 const MOTES = 48; // the most sparks there can be
