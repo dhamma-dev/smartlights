@@ -69,7 +69,7 @@ export function createPlayer(show) {
     // What a phone asks for:
     //   key          anything: handed back by `key`, so the phone can tell its request still stands
     //   effect       an effect's id
-    //   settings     { palette, speed, size, brush, text }
+    //   settings     { palette, speed, size, brush, text, genes, mix }
     //   brightness   0..1
     //   lightsKey    names the layout; `lights` itself ({ pos, ok, strings, flat, sure }, the arrays
     //                as base64) need only come when the key is new
@@ -108,6 +108,9 @@ export function createPlayer(show) {
         settings: {
           palette: String(s.palette || 'own'), speed: Number(s.speed) || 1, size: Number(s.size) || 1,
           brush: String(s.brush || '#ffffff'), text: String(s.text || '').slice(0, 80),
+          // For the morphing pattern (public/fx-morph.js): its dials, and the palettes it mixes.
+          genes: Array.isArray(s.genes) ? s.genes.slice(0, 80).map(Number) : null,
+          mix: Array.isArray(s.mix) ? s.mix.slice(0, 4).map((m) => [String(m[0]), Number(m[1]) || 0]) : null,
         },
         brightness: Math.min(1, Math.max(0, Number(body.brightness ?? 1))),
       };
