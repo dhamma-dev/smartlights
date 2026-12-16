@@ -851,7 +851,7 @@ let asked = null; // what the server was last asked to play, and has agreed to
 let asking = false;
 let askedAt = 0;
 let checkedAt = 0;
-let sent = { lights: null, glyphs: null }; // which layout and letters the server already has
+let sent = { lights: null, glyphs: null, points: null }; // which layout, letters and map of patterns the server already has
 let inkWas = new Uint8Array(0);
 let inkText = null;
 
@@ -868,12 +868,15 @@ function serve(out, cover) {
     inkWas = drawing;
     inkText = any ? b64(drawing) : null;
   }
+  // A drifting pattern is not sent dial by dial: the server is told of the walk, and takes it too.
+  const drift = state.effect === 'morph' ? morph.drift : null;
   const want = {
     effect: state.effect,
-    settings: settingsNow(),
+    settings: drift ? { ...settingsNow(), genes: null, mix: null, drift } : settingsNow(),
     brightness: state.brightness,
     lightsKey: `${me}:${session}:${placedN}`,
     glyphsKey: `${me}:${fx.text}`,
+    pointsKey: drift ? `${me}:${session}:${morph.pointsN}` : undefined,
     ink: inkText,
   };
   const wanted = JSON.stringify(want);
@@ -906,6 +909,8 @@ async function ask(want, wanted) {
       pos: b64(new Uint8Array(placed.pos.buffer)), ok: b64(placed.ok), strings: placed.strings, flat: placed.flat, sure: placed.sure,
     },
     glyphs: want.glyphsKey === sent.glyphs ? undefined : glyphsFor(fx.text),
+    points: !want.pointsKey || want.pointsKey === sent.points ? undefined : morph.table(),
+    now: Date.now(), // this device's clock, which a drift's starting time is told by
   });
   for (let attempt = 0; attempt < 2; attempt++) {
     const headers = { 'Content-Type': 'application/json', 'X-Client': me, 'X-N': String(++sentN) };
@@ -923,11 +928,11 @@ async function ask(want, wanted) {
     take = false;
     const { need } = await res.json();
     if (!need.length) {
-      sent = { lights: want.lightsKey, glyphs: want.glyphsKey };
+      sent = { lights: want.lightsKey, glyphs: want.glyphsKey, points: want.pointsKey || sent.points };
       asked = wanted;
       return;
     }
-    sent = { lights: null, glyphs: null }; // the server has forgotten them (it was restarted): send all
+    sent = { lights: null, glyphs: null, points: null }; // the server has forgotten them (it was restarted): send all
   }
 }
 

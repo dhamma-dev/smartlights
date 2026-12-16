@@ -439,7 +439,7 @@ add('shape', 'creep', 'Frost', 'Frost creeping from light to neighbouring light 
   };
 });
 
-add('shape', 'snow', 'Snowfall', 'Snow settling on the tops of things and building up, while the inside glows.', (L) => {
+add('shape', 'snowfall', 'Snowfall', 'Snow settling on the tops of things and building up, while the inside glows.', (L) => {
   const S = L.shape;
   const snow = new Float32Array(L.n);
   return (f) => {

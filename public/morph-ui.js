@@ -7,7 +7,7 @@
 // stays as you move about the map until it is undone.
 
 import { PALETTES } from './fx-core.js';
-import { GENES, GENE_GROUPS, PRESETS, layout, blendAt, stir, nudge } from './fx-morph.js';
+import { GENES, GENE_GROUPS, PRESETS, KIN, ONLY, MAP_TALL, DRIFT_S, has, layout, blendAt, stir, nudge, makeWalk } from './fx-morph.js';
 
 const el = (tag, props = {}, ...kids) => {
   const node = Object.assign(document.createElement(tag), props);
@@ -23,20 +23,29 @@ const dotColours = (id) => {
 };
 
 const TAP_S = 2.5; // seconds for a tapped pattern to take over
-const DRIFT_S = 9; // the same when drifting, and then as long again resting there
 
 // root: the element to build in. saved: what save() was last given, if anything.
 // change({ genes, mix }): the pattern to show now. save(state): keep this for next time.
 export function createMorph({ root, saved, change, save }) {
   const places = layout(PRESETS);
   const first = places[PRESETS.findIndex((p) => p.id === 'lighthouse')];
-  const m = { x: first[0], y: first[1], tweak: {}, kept: [], drift: false, open: [], ...saved };
+  // drift: null, or the walk being taken: { seed, t0 (when it set out, by Date.now()), from }.
+  const m = { x: first[0], y: first[1], tweak: {}, kept: [], drift: null, open: [], ...saved };
+  if (!m.drift || typeof m.drift !== 'object' || !m.drift.from) m.drift = null;
   let points = []; // every dot: the presets, then the ones kept by hand
+  let pointsN = 0; // counts the changes to them
+  const goTo = el('select', { id: 'morph-go', title: 'Turn into a pattern, picked by name' });
   const gather = () => {
     points = [
       ...PRESETS.map((p, k) => ({ ...p, at: places[k] })),
-      ...m.kept.map((p) => ({ ...p, kind: 'kept', at: [p.x, p.y] })),
+      ...m.kept.map((p) => ({ ...p, kind: 'kept', kin: 'kept', at: [p.x, p.y] })),
     ];
+    pointsN++;
+    // The same patterns as a list, for finding one by name.
+    goTo.replaceChildren(el('option', { value: '', textContent: 'Go to…' }), ...KIN.map((kin) => {
+      const some = points.map((p, at) => ({ p, at })).filter(({ p }) => p.kin === kin.id).sort((a, b) => a.p.name.localeCompare(b.p.name));
+      return some.length ? el('optgroup', { label: kin.name }, ...some.map(({ p, at }) => el('option', { value: at, textContent: p.name }))) : '';
+    }));
   };
   gather();
 
@@ -48,8 +57,8 @@ export function createMorph({ root, saved, change, save }) {
   const keepBtn = el('button', { textContent: 'Keep', title: 'Add this pattern to the map' });
   const dropBtn = el('button', { textContent: 'Remove', title: 'Take this kept pattern off the map' });
   const dials = el('div', { id: 'morph-genes' });
-  const hint = el('p', { id: 'morph-hint', textContent: 'Tap a dot to turn into that pattern. Drag the ring to mix the ones around it. Diamonds are new patterns.' });
-  root.append(canvas, now, el('div', { className: 'row' }, driftBtn, mutateBtn, undoBtn, keepBtn, dropBtn), hint, dials);
+  const hint = el('p', { id: 'morph-hint', textContent: 'Tap a dot to turn into that pattern. Drag the ring to mix the ones around it. Diamonds are new patterns. Drift wanders by itself, and keeps going with this phone asleep.' });
+  root.append(canvas, now, el('div', { className: 'row' }, goTo, driftBtn, mutateBtn), el('div', { className: 'row' }, undoBtn, keepBtn, dropBtn), hint, dials);
 
   // ---- where we are ----
 
@@ -67,7 +76,14 @@ export function createMorph({ root, saved, change, save }) {
 
   function work() {
     let said;
-    if (trip) {
+    if (walk) {
+      // Drifting: wherever the walk has got to by now.
+      const w = walk((Date.now() - m.drift.t0) / 1000);
+      plain = { genes: w.genes, mix: w.mix };
+      parts = [{ at: w.to, share: w.share }];
+      [m.x, m.y] = [w.x, w.y];
+      said = w.share < 1 ? `Drifting to ${points[w.to].name}: ${Math.round(w.share * 100)}%` : `Drifting: ${points[w.to].name}`;
+    } else if (trip) {
       // Straight from the pattern we had to the one tapped, whatever lies between them on the map.
       const k = ease(Math.min(1, trip.t / trip.time));
       plain = stir([[trip.from, 1 - k], [points[trip.to], k]]);
@@ -83,7 +99,7 @@ export function createMorph({ root, saved, change, save }) {
     const nudged = Object.keys(m.tweak).length;
     now.textContent = said + (nudged ? `, with ${nudged} ${nudged === 1 ? 'dial' : 'dials'} nudged` : '');
     undoBtn.disabled = !nudged;
-    dropBtn.hidden = !(!trip && parts.length === 1 && points[parts[0].at].kind === 'kept');
+    dropBtn.hidden = !(!trip && !walk && parts.length === 1 && points[parts[0].at].kind === 'kept');
     showDials();
     draw();
     later();
@@ -98,9 +114,12 @@ export function createMorph({ root, saved, change, save }) {
   // ---- the dials ----
 
   const rows = new Map(); // gene id -> { row, input, value, box }
+  const titles = new Map(); // group id -> its heading
   let holding = null; // the dial under a finger, which must not be moved from under it
   for (const group of GENE_GROUPS) {
-    const box = el('details', { open: m.open.includes(group.id) }, el('summary', { textContent: group.name }));
+    const title = el('summary', { textContent: group.name });
+    const box = el('details', { open: m.open.includes(group.id) }, title);
+    titles.set(group.id, title);
     box.ontoggle = () => {
       m.open = GENE_GROUPS.map((g) => g.id).filter((id) => (id === group.id ? box.open : m.open.includes(id)));
       later();
@@ -130,6 +149,12 @@ export function createMorph({ root, saved, change, save }) {
   }
 
   function showDials() {
+    // A part with nothing switched on says so, since its other dials then do nothing.
+    const on = has(mixed);
+    for (const group of GENE_GROUPS) {
+      const off = on[group.id] !== undefined && on[group.id] < 0.02;
+      titles.get(group.id).textContent = group.name + (off ? ' (off: turn up the first dial)' : '');
+    }
     for (const gene of GENES) {
       const { row, input, value, box } = rows.get(gene.id);
       if (!box.open) continue;
@@ -149,7 +174,8 @@ export function createMorph({ root, saved, change, save }) {
     if (!wide) return;
     const scale = window.devicePixelRatio || 1;
     if (side !== wide || canvas.width !== Math.round(wide * scale)) {
-      canvas.width = canvas.height = Math.round(wide * scale);
+      canvas.width = Math.round(wide * scale);
+      canvas.height = Math.round(wide * MAP_TALL * scale);
       side = wide;
       g.setTransform(scale, 0, 0, scale, 0, 0);
     }
@@ -157,7 +183,26 @@ export function createMorph({ root, saved, change, save }) {
   function draw() {
     fit();
     if (!side) return;
-    g.clearRect(0, 0, side, side);
+    g.clearRect(0, 0, side, side * MAP_TALL);
+    // Names go under their dots; or to one side, where that would sit on another name or another
+    // dot; or nowhere, if there is no room at all (the list finds those, and so does the ring).
+    g.font = '11px system-ui, sans-serif';
+    const taken = points.map((p) => [p.at[0] * side - 7, p.at[1] * side - 7, p.at[0] * side + 7, p.at[1] * side + 7]);
+    const named = points.map((p, at) => {
+      const x = p.at[0] * side;
+      const y = p.at[1] * side;
+      const wide = g.measureText(p.name).width;
+      const mid = Math.min(side - wide / 2 - 3, Math.max(wide / 2 + 3, x));
+      const tries = [[mid - wide / 2, y + 9], [x + 10, y - 6], [x - 10 - wide, y - 6]]; // (never over it: that reads as the dot above's)
+      for (const [left, top] of tries) {
+        const box = [left - 2, top, left + wide + 2, top + 12];
+        if (box[0] < 0 || box[2] > side || box[1] < 0) continue;
+        if (taken.some((o, k) => k !== at && box[0] < o[2] && box[2] > o[0] && box[1] < o[3] && box[3] > o[1])) continue;
+        taken.push(box);
+        return { x: left, y: top, wide, shown: true };
+      }
+      return { x: mid - wide / 2, y: y + 9, wide, shown: false };
+    });
     const share = new Map(parts.map((p) => [p.at, p.share]));
     // Threads from the ring to what the pattern is made of.
     for (const [at, w] of share) {
@@ -168,7 +213,7 @@ export function createMorph({ root, saved, change, save }) {
       g.lineTo(points[at].at[0] * side, points[at].at[1] * side);
       g.stroke();
     }
-    g.textAlign = 'center';
+    g.textAlign = 'left';
     g.textBaseline = 'top';
     points.forEach((p, at) => {
       const x = p.at[0] * side;
@@ -202,10 +247,22 @@ export function createMorph({ root, saved, change, save }) {
         g.arc(x, y, 2.2, 0, Math.PI * 2);
         g.fill();
       }
-      g.font = `${on ? '600 ' : ''}11px system-ui, sans-serif`;
-      g.fillStyle = on ? '#fff' : '#9aa3ae';
-      g.fillText(p.name, Math.min(side - 30, Math.max(30, x)), y + 9);
+      if (!on && named[at].shown) {
+        g.font = '11px system-ui, sans-serif';
+        g.fillStyle = '#9aa3ae';
+        g.fillText(p.name, named[at].x, named[at].y);
+      }
     });
+    // What the pattern is made of is always named, over anything in the way.
+    g.font = '600 11px system-ui, sans-serif';
+    for (const at of share.keys()) {
+      const t = named[at];
+      const wide = g.measureText(points[at].name).width;
+      g.fillStyle = 'rgba(11,13,17,0.85)';
+      g.fillRect(t.x - 3, t.y - 1, wide + 6, 14);
+      g.fillStyle = '#fff';
+      g.fillText(points[at].name, t.x, t.y);
+    }
     g.strokeStyle = '#fff';
     g.lineWidth = 2;
     g.beginPath();
@@ -215,7 +272,7 @@ export function createMorph({ root, saved, change, save }) {
 
   const spot = (e) => {
     const box = canvas.getBoundingClientRect();
-    return { x: Math.min(1, Math.max(0, (e.clientX - box.left) / box.width)), y: Math.min(1, Math.max(0, (e.clientY - box.top) / box.height)) };
+    return { x: Math.min(1, Math.max(0, (e.clientX - box.left) / box.width)), y: Math.min(MAP_TALL, Math.max(0, (e.clientY - box.top) / box.width)) };
   };
   const dotNear = (at) => {
     const hit = points.map((p, k) => ({ k, d: Math.hypot(p.at[0] - at.x, p.at[1] - at.y) * side })).sort((a, b) => a.d - b.d)[0];
@@ -251,36 +308,44 @@ export function createMorph({ root, saved, change, save }) {
 
   // ---- drifting ----
 
-  let rest = 0; // seconds left to stay where we are
-  const been = [];
+  // The walk (fx-morph.js) is worked out from when it set out and the clock, here and by the
+  // computer playing the lights alike, so it carries on there with this phone asleep, and the two
+  // are still in step when the phone wakes.
+  let walk = null;
+  let walked = '';
   function setDrift(on) {
-    m.drift = on;
-    driftBtn.classList.toggle('on', on);
-    rest = 0;
+    if (on) {
+      trip = aim = null;
+      m.drift = { seed: Math.floor(Math.random() * 1e6), t0: Date.now(), from: { x: m.x, y: m.y, genes: plain.genes, mix: plain.mix } };
+    } else if (walk) {
+      // Stopped on the way somewhere: carry on to there, and stop.
+      const w = walk((Date.now() - m.drift.t0) / 1000);
+      if (w.share < 1) trip = { from: w.from, to: w.to, x: w.fromAt[0], y: w.fromAt[1], t: w.into, time: DRIFT_S };
+      m.drift = null;
+    }
+    walk = m.drift ? makeWalk(points, m.drift.from, m.drift.seed) : null;
+    driftBtn.classList.toggle('on', !!walk);
+    fresh = true;
     later();
   }
-  const stopDrift = () => m.drift && setDrift(false);
-  function wander(dt) {
-    if (trip) return;
-    rest -= dt;
-    if (rest > 0) return;
-    // On to a pattern nearby that has not just been visited.
-    const near = points.map((p, at) => ({ at, d: Math.hypot(p.at[0] - m.x, p.at[1] - m.y) }))
-      .filter((p) => p.d > 0.02 && !been.includes(p.at)).sort((a, b) => a.d - b.d).slice(0, 6);
-    const next = near[Math.floor(Math.random() * near.length)];
-    if (!next) return;
-    been.push(next.at);
-    if (been.length > Math.min(12, points.length - 7)) been.shift();
-    head(next.at, DRIFT_S);
-    rest = DRIFT_S;
-  }
+  const stopDrift = () => walk && setDrift(false);
 
   // ---- buttons ----
 
-  driftBtn.onclick = () => setDrift(!m.drift);
+  driftBtn.onclick = () => setDrift(!walk);
+  goTo.onchange = () => {
+    if (goTo.value !== '') {
+      stopDrift();
+      aim = null;
+      head(Number(goTo.value), TAP_S);
+    }
+    goTo.value = '';
+  };
   mutateBtn.onclick = () => {
     stopDrift();
-    const some = [...GENES].sort(() => Math.random() - 0.5).slice(0, 5);
+    // Five dials at random, from those that do something as the pattern stands.
+    const on = has(mixed);
+    const some = GENES.filter((gene) => gene.id !== 'sizing' && (!ONLY[gene.id] || on[ONLY[gene.id]] > 0.5)).sort(() => Math.random() - 0.5).slice(0, 5);
     for (const gene of some) {
       // Roughly bell-shaped, a sixth of the dial's travel either way.
       const push = (Math.random() + Math.random() + Math.random() - 1.5) * 0.33 * (gene.max - gene.min);
@@ -309,7 +374,8 @@ export function createMorph({ root, saved, change, save }) {
     gather();
     fresh = true;
   };
-  setDrift(m.drift);
+  if (m.drift) walk = makeWalk(points, m.drift.from, m.drift.seed); // still drifting from last time
+  driftBtn.classList.toggle('on', !!walk);
   work();
 
   let last = 0;
@@ -318,8 +384,12 @@ export function createMorph({ root, saved, change, save }) {
     tick(t) {
       const dt = Math.min(0.1, Math.max(0, (t - last) / 1000));
       last = t;
-      if (m.drift) wander(dt);
-      if (trip) {
+      if (walk) {
+        const w = walk((Date.now() - m.drift.t0) / 1000);
+        const where = `${w.to}:${w.share}`;
+        if (where !== walked) fresh = true;
+        walked = where;
+      } else if (trip) {
         trip.t += dt;
         const k = ease(Math.min(1, trip.t / trip.time));
         const to = points[trip.to].at;
@@ -360,5 +430,14 @@ export function createMorph({ root, saved, change, save }) {
     },
     points: () => points,
     state: m,
+    // While drifting: what the computer playing the lights needs to take the same walk.
+    get drift() {
+      return walk ? { seed: m.drift.seed, t0: m.drift.t0, from: m.drift.from, tweak: m.tweak } : null;
+    },
+    // The patterns it walks among, and a number that changes when they do.
+    get pointsN() {
+      return pointsN;
+    },
+    table: () => points.map((p) => ({ at: p.at, genes: Array.from(p.genes), mix: p.mix })),
   };
 }
