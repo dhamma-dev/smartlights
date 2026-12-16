@@ -146,9 +146,59 @@ function setFrame(buf) {
 let playN = 0; // the number on the request that last asked for an effect to be played here
 const player = createPlayer((buf) => setFrame(buf)); // plays effects here, when a phone asks (player.js)
 
+// What is being played here is written down, so that if this program is stopped and started again
+// (a restart, a new version, the laptop waking badly) the lights carry on as they were, with the
+// phone that asked still asleep in a pocket.
+const PLAY_FILE = process.env.PLAY_FILE || path.join(ROOT, `.last-play-${PORT}.json`);
+const lastPlay = {}; // the last request, whole
+const sentOnce = {}; // the layout, letters and map points, which a phone sends once and afterwards only names
+let saving = null;
+function rememberPlay(body, client) {
+  for (const part of ['lights', 'glyphs', 'points']) {
+    const key = body[`${part}Key`];
+    if (body[part] !== undefined) sentOnce[part] = { key, value: body[part] };
+    else if (key !== undefined && sentOnce[part]?.key === key) body[part] = sentOnce[part].value;
+  }
+  lastPlay.body = body;
+  lastPlay.driver = client;
+  lastPlay.at = Date.now();
+  clearTimeout(saving);
+  saving = setTimeout(() => fs.writeFile(PLAY_FILE, JSON.stringify(lastPlay), () => {}), 500);
+}
+function forgetPlay() {
+  if (!lastPlay.body) return;
+  lastPlay.body = null;
+  clearTimeout(saving);
+  fs.rm(PLAY_FILE, { force: true }, () => {});
+}
+function resumePlay() {
+  let saved;
+  try {
+    saved = JSON.parse(fs.readFileSync(PLAY_FILE, 'utf8'));
+  } catch {
+    return;
+  }
+  if (!saved?.body) return;
+  try {
+    // (A pattern that was drifting has drifted on for as long as this program was away.)
+    if (Number.isFinite(saved.body.now)) saved.body.now += Date.now() - saved.at;
+    const made = player.set(saved.body, count);
+    if (made.need?.length) return;
+    Object.assign(lastPlay, saved, { at: Date.now() });
+    driver = saved.driver;
+    driverSeen = Date.now();
+    console.log(`Carrying on with what was playing: ${saved.body.effect}`);
+  } catch (err) {
+    console.log(`Could not carry on with what was playing (${err.message})`);
+  }
+}
+
 function setLayout(n, list) {
   const resized = n !== count;
-  if (resized) player.forget();
+  if (resized) {
+    player.forget();
+    forgetPlay();
+  }
   count = n;
   strings = list;
   broadcast('config', { count, strings });
@@ -275,6 +325,7 @@ async function handle(req, res) {
         return;
       }
       player.stop(); // the phone is drawing the frames itself again
+      forgetPlay();
     }
     if (req.headers['x-t'] !== undefined && Number.isFinite(made)) later(body, made, client);
     else {
@@ -298,7 +349,9 @@ async function handle(req, res) {
     try {
       clearBeat();
       playN = Number(req.headers['x-n']) || 0;
-      return json(res, 200, player.set(body, count));
+      const made = player.set(body, count);
+      if (!made.need?.length) rememberPlay(body, client);
+      return json(res, 200, made);
     } catch (err) {
       return json(res, 400, { error: err.message, count });
     }
@@ -450,6 +503,7 @@ if (wled) {
   wled.send(frame);
 }
 
+resumePlay();
 http.createServer(listener).listen(PORT, () => {
   console.log(`Simulator:        http://localhost:${PORT}/sim`);
   console.log(`All in one (lab): http://localhost:${PORT}/lab`);
