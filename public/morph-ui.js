@@ -105,9 +105,11 @@ export function createMorph({ root, saved, change, save }) {
     later();
   }
 
-  // Set off for dot `to`, to arrive in `time` seconds.
+  // Set off for dot `to`, to arrive in `time` seconds. Asked for by name or by a tap, a pattern
+  // comes as it is: any dials nudged by hand go back, turning with the rest.
   function head(to, time) {
-    trip = { from: plain, to, x: m.x, y: m.y, t: 0, time };
+    trip = { from: mixed || plain, to, x: m.x, y: m.y, t: 0, time };
+    m.tweak = {};
     fresh = true;
   }
 

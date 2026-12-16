@@ -288,6 +288,7 @@ async function handle(req, res) {
 
   // Play an effect here instead of having the phone send every frame: see player.js.
   if (route === 'GET /api/play') return json(res, 200, { key: player.key, driver });
+  if (route === 'GET /api/playing') return json(res, 200, player.now || {});
   if (route === 'POST /api/play') {
     const body = JSON.parse(await readBody(req, 8e6));
     const client = req.headers['x-client'] || 'unknown';
