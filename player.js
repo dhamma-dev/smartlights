@@ -75,6 +75,10 @@ export function createPlayer(show) {
     get since() {
       return since;
     },
+    // What is being played, for looking into why something does not look as it should.
+    get now() {
+      return playing && { effect: playing.effect, settings: playing.settings, brightness: playing.brightness, drifting: !!walk };
+    },
     stop,
     // The set of lights changed: what was known about the old set is no use.
     forget() {
