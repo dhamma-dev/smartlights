@@ -1,0 +1,26 @@
+# Smart lights on a NAS, or any machine with Docker:
+#
+#   docker compose up -d
+#
+# then open https://<this machine's address>:8443 on the phone (accept the certificate once).
+# To move to a newer image:  docker compose pull && docker compose up -d
+
+services:
+  smartlights:
+    image: ghcr.io/dhamma-dev/smartlights:latest
+    container_name: smartlights
+    restart: unless-stopped
+    environment:
+      # The WLED controller's address on the network.
+      WLED: 192.168.1.83
+      # This machine's address on the network, and any name it goes by, so the https certificate
+      # matches what the phone is asked to open. Example: "192.168.1.20,nas.local"
+      # CERT_NAMES: 192.168.1.20
+    ports:
+      - "8443:8443" # the phone app (https, which phones need before they allow the camera)
+      - "8080:8080" # the same without https, and the simulator at /sim
+    volumes:
+      - smartlights-data:/data # scans, the certificate, and what was last playing
+
+volumes:
+  smartlights-data:

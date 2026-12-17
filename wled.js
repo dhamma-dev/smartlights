@@ -7,6 +7,7 @@
 // frame is sent again every second to hold a still picture.
 
 import dgram from 'node:dgram';
+import net from 'node:net';
 
 const DDP_PORT = 4048;
 const MAX_DATA = 1440; // bytes of colour per packet (480 lights), small enough to never be fragmented
@@ -64,6 +65,7 @@ export function createWledOutput(spec, { port = DDP_PORT } = {}) {
   let sequence = 0;
   let current = null;
   let complained = false;
+  let resting = false; // nothing is sent while the controllers are switched off
 
   const failed = (err) => {
     if (err && !complained) {
@@ -74,7 +76,7 @@ export function createWledOutput(spec, { port = DDP_PORT } = {}) {
   socket.on('error', failed);
 
   const flush = () => {
-    if (!current) return;
+    if (!current || resting) return;
     sequence = (sequence % 15) + 1; // 1..15; 0 would mean "not numbered"
     for (const t of targets) {
       const rgb = current.subarray(t.start * 3, t.count === Infinity ? undefined : (t.start + t.count) * 3);
@@ -90,6 +92,15 @@ export function createWledOutput(spec, { port = DDP_PORT } = {}) {
       current = frame;
       flush();
     },
+    // Stop sending (the last frame is kept), and start again with it.
+    rest() {
+      resting = true;
+    },
+    wake() {
+      resting = false;
+      complained = false;
+      flush();
+    },
     close() {
       clearInterval(timer);
       socket.close();
@@ -99,9 +110,9 @@ export function createWledOutput(spec, { port = DDP_PORT } = {}) {
 
 // Asks a controller how its lights are set up: how many are on each of its outputs, in order.
 // Returns a list such as [50, 50, 100], or null if the controller does not answer.
-export async function readLayout(host, { timeout = 3000 } = {}) {
+export async function readLayout(host, { timeout = 3000, port = 80 } = {}) {
   const ask = async (path) => {
-    const res = await fetch(`http://${host}${path}`, { signal: AbortSignal.timeout(timeout) });
+    const res = await fetch(`http://${host}${port === 80 ? '' : `:${port}`}${path}`, { signal: AbortSignal.timeout(timeout) });
     if (!res.ok) throw new Error(`${res.status}`);
     return res.json();
   };
@@ -118,4 +129,20 @@ export async function readLayout(host, { timeout = 3000 } = {}) {
     if (whole(n)) return [n];
   } catch {}
   return null;
+}
+
+// Is a controller switched on? The lightest way to find out: ring its web port and see if it picks
+// up. No page is asked for, so a controller busy showing frames is not held up. Nothing answers
+// for a controller with no power.
+export function answers(host, { port = 80, timeout = 2500 } = {}) {
+  return new Promise((done) => {
+    const socket = net.connect({ host, port });
+    const end = (yes) => {
+      socket.destroy();
+      done(yes);
+    };
+    socket.setTimeout(timeout, () => end(false));
+    socket.once('connect', () => end(true));
+    socket.once('error', () => end(false));
+  });
 }

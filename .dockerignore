@@ -1,0 +1,18 @@
+# Only the server, its pages and its package list go into the image.
+.git
+.github
+.claude
+node_modules
+tools
+README.md
+compose.yaml
+Dockerfile
+.dockerignore
+.DS_Store
+# What a running server saves: these belong to the machine it ran on, not to the image.
+.cert
+calibration.json
+recordings
+captures
+.last-play-*.json
+*.MOV
