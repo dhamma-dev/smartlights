@@ -36,6 +36,7 @@ To move to a newer image: `docker compose pull && docker compose up -d`.
 | `CERT_NAMES` | The NAS's address, and any name it goes by, for the https certificate: `192.168.1.20,nas.local`. |
 | `LEDS`, `STRINGS` | How many lights, and how many on each string (`STRINGS=50,50,100`), if the controller should not be asked. |
 | `HTTPS_PORT`, `HTTP_PORT` | In the compose file only: the ports on the NAS, 8443 and 8080 unless set. |
+| `PUID`, `PGID` | The user and group the server runs as in the container: 1000 and 1000 unless set. |
 | `PORT`, `TLS_PORT` | The ports inside the container: 8080 and 8443. |
 | `ALWAYS_ON=1` | Never rest (see below). |
 | `WLED_PORT`, `WLED_HTTP_PORT` | The controller's ports for frames (4048) and for its own web page (80), if they were changed. |
@@ -46,7 +47,11 @@ If the controller stops answering (three knocks on its web port, ten seconds apa
 
 ### What is kept
 
-Everything the server saves is in `/data` (the `smartlights-data` volume): the scans (`calibration.json`), the https certificate, and what was last playing. To bring scans over from another machine that is running the server, over the network:
+Everything the server saves is in `/data` (the `smartlights-data` volume): the scans (`calibration.json`), the https certificate, and what was last playing.
+
+`/data` can instead be a folder of the NAS's own (`/volume1/docker/smartlights:/data`, say). If that folder belongs to somebody else, the container hands it to the user the server runs as when it starts; set `PUID` and `PGID` to the folder's owner to keep it theirs.
+
+To bring scans over from another machine that is running the server, over the network:
 
 ```
 node tools/copy-scans.mjs http://<the other machine>:8080 http://<the NAS>:8080
