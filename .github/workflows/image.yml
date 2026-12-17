@@ -48,8 +48,8 @@ jobs:
           curl -fsk https://localhost:8443/ | grep -qi '<title>'
           curl -fs http://localhost:8080/fx-morph.js > /dev/null
           curl -fs http://localhost:8080/vendor/three/build/three.module.js > /dev/null
-          echo "runs as user $(docker exec try id -u)"
-          test "$(docker exec try id -u)" != 0
+          echo "the server runs as user $(docker exec try stat -c %u /proc/1)"
+          test "$(docker exec try stat -c %u /proc/1)" = 1000
           docker exec try test -s /data/.cert/cert.pem
           # Nothing answers at that address, so the server should come to rest...
           for i in $(seq 1 60); do docker logs try 2>&1 | grep -q 'resting until it is back' && break; sleep 1; done
@@ -61,6 +61,39 @@ jobs:
           echo "stopped with exit code $(docker inspect -f '{{.State.ExitCode}}' try)"
           test "$(docker inspect -f '{{.State.ExitCode}}' try)" = 0
           docker logs try
+
+      # A NAS often hands the container a folder of its own to save in, owned by somebody else.
+      # The server must still be able to save: a scan, the certificate, what was last playing.
+      - name: Try it with a data folder that belongs to somebody else
+        run: |
+          set -e
+          scan='{"id":"try","name":"Try","count":100,"aspect":1,"points":[]}'
+          try() { # name, then the options to run it with
+            name=$1; shift
+            docker run -d --name $name -p 8080:8080 -p 8443:8443 -e WLED=192.0.2.1 -e LEDS=100 "$@" smartlights:try > /dev/null
+            for i in $(seq 1 30); do curl -fs http://localhost:8080/api/config > /dev/null && break; sleep 1; done
+            echo "$name: the server runs as user $(docker exec $name stat -c %u /proc/1)"
+            curl -fs -X POST -H 'content-type: application/json' -d "$scan" http://localhost:8080/api/views
+            echo
+            curl -fs http://localhost:8080/api/views | grep -q '"id":"try"'
+            curl -fsk https://localhost:8443/ | grep -qi '<title>'
+            docker logs $name 2>&1 | grep -i 'data folder' || true
+            docker rm -f $name > /dev/null
+          }
+          # Owned by root, as a folder made on the NAS would be.
+          mkdir "$RUNNER_TEMP/roots" && sudo chown root:root "$RUNNER_TEMP/roots" && sudo chmod 755 "$RUNNER_TEMP/roots"
+          try roots -v "$RUNNER_TEMP/roots:/data"
+          sudo test -s "$RUNNER_TEMP/roots/calibration.json"
+          test "$(sudo stat -c %u "$RUNNER_TEMP/roots/calibration.json")" = 1000
+          # Owned by a user of the NAS's, with the container told who (PUID and PGID).
+          mkdir "$RUNNER_TEMP/theirs" && sudo chown 1026:100 "$RUNNER_TEMP/theirs" && sudo chmod 755 "$RUNNER_TEMP/theirs"
+          try theirs -v "$RUNNER_TEMP/theirs:/data" -e PUID=1026 -e PGID=100
+          test "$(sudo stat -c %u:%g "$RUNNER_TEMP/theirs/calibration.json")" = 1026:100
+          # Started as a user outright, with a folder that is already that user's.
+          mkdir "$RUNNER_TEMP/own" && sudo chown 1026:100 "$RUNNER_TEMP/own"
+          try own -v "$RUNNER_TEMP/own:/data" --user 1026:100
+          # And the ordinary case again: a volume of Docker's own.
+          try plain -v smartlights-try:/data
 
       - uses: docker/login-action@v4
         with:
