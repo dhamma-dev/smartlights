@@ -10,7 +10,7 @@ name: Container image
 on:
   push:
     branches: [main, splat-capture]
-    paths-ignore: ['README.md', 'tools/**']
+    paths-ignore: ['README.md', 'compose.yaml', 'tools/**']
   workflow_dispatch:
 
 permissions:
