@@ -14,6 +14,9 @@ RUN apk add --no-cache openssl su-exec && mkdir /data && chown node:node /data
 WORKDIR /app
 # Everything the server saves (scans, the certificate, what was last playing) goes in /data.
 ENV NODE_ENV=production DATA_DIR=/data
+# Which commit this was built from: the server reports it at /api/health.
+ARG BUILD=unknown
+ENV BUILD=$BUILD
 COPY --from=packages /app/node_modules ./node_modules
 COPY package.json server.js player.js wled.js ./
 COPY public ./public

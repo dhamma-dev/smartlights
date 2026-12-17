@@ -251,6 +251,35 @@ const stir = () => {
   if (watching && !lightsOn) knock();
 };
 
+// ---- how this copy is doing ----
+//
+// For a copy running somewhere its log cannot be read from (a container on a NAS): which build it
+// is, whether it can save, whether https is up, and whether it can see the lights.
+const BUILD = process.env.BUILD || 'source';
+const secure = { on: false, why: 'not started yet' };
+function canSave() {
+  try {
+    fs.mkdirSync(DATA, { recursive: true });
+    const probe = path.join(DATA, '.can-save');
+    fs.writeFileSync(probe, '');
+    fs.unlinkSync(probe);
+    return { saves: true };
+  } catch (err) {
+    return { saves: false, whyNot: err.message };
+  }
+}
+function health() {
+  return {
+    build: BUILD,
+    ...canSave(),
+    user: process.getuid?.() ?? null,
+    https: secure.on,
+    ...(secure.on ? {} : { httpsWhyNot: secure.why }),
+    lights: wled ? (lightsOn ? 'on' : 'off') : 'simulated',
+    playing: player.playing,
+  };
+}
+
 function setLayout(n, list) {
   const resized = n !== count;
   if (resized) {
@@ -339,6 +368,7 @@ async function handle(req, res) {
   }
 
   if (route === 'GET /api/config') return json(res, 200, { count, strings });
+  if (route === 'GET /api/health') return json(res, 200, health());
 
   // How evenly frames have been arriving from whoever is driving, for chasing choppy lights:
   // the gaps between the last few hundred, in milliseconds.
@@ -590,8 +620,14 @@ http.createServer(listener).listen(PORT, () => {
 
 try {
   https.createServer(loadCert(ips), listener).listen(TLS_PORT, () => {
+    secure.on = true;
     for (const name of CERT_NAMES.length ? CERT_NAMES : ips) console.log(`Phone app:        https://${name}:${TLS_PORT}/`);
   });
 } catch (err) {
+  secure.why = err.message;
   console.log(`No https, so phones cannot use the camera (${err.message})`);
+}
+{
+  const { saves, whyNot } = canSave();
+  if (!saves) console.log(`NOTHING CAN BE SAVED: the data folder ${DATA} cannot be written to (${whyNot}). Scans and settings will be lost.`);
 }
