@@ -14,6 +14,10 @@ services:
     image: ghcr.io/dhamma-dev/smartlights:latest
     container_name: smartlights
     restart: unless-stopped
+    # Starts as root just long enough to make sure /data can be written to, then runs the server
+    # as PUID:PGID. (Said outright so that a container recreated from an older one cannot inherit
+    # another user and be left unable to save.)
+    user: "0:0"
     environment:
       # The WLED controller's address on the network.
       WLED: ${WLED:-192.168.1.83}
