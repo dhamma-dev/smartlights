@@ -1,0 +1,97 @@
+name: Container image
+
+# Builds the server as a container image, tries it, and publishes it to GitHub's registry:
+#
+#   ghcr.io/<owner>/smartlights:latest          the branch the phone app is run from (splat-capture)
+#   ghcr.io/<owner>/smartlights:<branch name>   each branch as it stands
+#
+# for both kinds of machine a NAS is likely to be (Intel/AMD and ARM).
+
+on:
+  push:
+    branches: [main, splat-capture]
+    paths-ignore: ['README.md', 'tools/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build for this machine
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: smartlights:try
+          cache-from: type=gha
+
+      # With a controller address where nothing answers, as when the lights are switched off.
+      - name: Try it
+        run: |
+          set -e
+          docker run -d --name try -p 8080:8080 -p 8443:8443 -e WLED=192.0.2.1 -e LEDS=100 smartlights:try
+          for i in $(seq 1 30); do curl -fs http://localhost:8080/api/config > /dev/null && break; sleep 1; done
+          echo "config: $(curl -fs http://localhost:8080/api/config)"
+          curl -fs http://localhost:8080/api/config | grep -q '"count":100'
+          curl -fsk https://localhost:8443/ | grep -qi '<title>'
+          curl -fs http://localhost:8080/fx-morph.js > /dev/null
+          curl -fs http://localhost:8080/vendor/three/build/three.module.js > /dev/null
+          echo "runs as user $(docker exec try id -u)"
+          test "$(docker exec try id -u)" != 0
+          docker exec try test -s /data/.cert/cert.pem
+          # Nothing answers at that address, so the server should come to rest...
+          for i in $(seq 1 60); do docker logs try 2>&1 | grep -q 'resting until it is back' && break; sleep 1; done
+          docker logs try 2>&1 | grep 'resting until it is back'
+          curl -fs http://localhost:8080/api/play | grep -q '"resting":true'
+          # ...and then use next to nothing.
+          docker stats --no-stream --format 'at rest: {{.CPUPerc}} of a processor, {{.MemUsage}}' try
+          docker stop -t 5 try > /dev/null
+          echo "stopped with exit code $(docker inspect -f '{{.State.ExitCode}}' try)"
+          test "$(docker inspect -f '{{.State.ExitCode}}' try)" = 0
+          docker logs try
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/splat-capture' }}
+
+      - name: Build for both kinds of machine and publish
+        id: publish
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Say what was published
+        run: |
+          echo '### Published' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.publish.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

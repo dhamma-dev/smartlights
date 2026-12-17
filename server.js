@@ -9,18 +9,22 @@ import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createWledOutput, readLayout, totalLights } from './wled.js';
+import { createWledOutput, readLayout, totalLights, answers } from './wled.js';
 import { createPlayer } from './player.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
 const THREE_DIR = path.join(ROOT, 'node_modules', 'three');
-const CAL_FILE = process.env.CAL_FILE || path.join(ROOT, 'calibration.json');
-const CERT_DIR = path.join(ROOT, '.cert');
+// Everything this program saves (the scans, the https certificate, what was last playing, films
+// of scans) goes in one folder: this one, or DATA_DIR, which is what a container keeps on a volume.
+const DATA = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : ROOT;
+const CAL_FILE = process.env.CAL_FILE || path.join(DATA, 'calibration.json');
+const CERT_DIR = path.join(DATA, '.cert');
 const PORT = Number(process.env.PORT) || 8080;
 const TLS_PORT = Number(process.env.TLS_PORT) || 8443;
 
@@ -54,9 +58,11 @@ if (process.env.STRINGS) {
   }
 }
 // With one controller and nothing said about the lights, ask the controller how they are set up.
+const WLED_WEB = Number(process.env.WLED_HTTP_PORT) || 80; // the controllers' own web port
+const askable = wled && wled.targets.length === 1 && wled.targets[0].count === Infinity && !process.env.LEDS && !process.env.STRINGS;
 let asked = null;
-if (wled && wled.targets.length === 1 && wled.targets[0].count === Infinity && !process.env.LEDS && !process.env.STRINGS) {
-  asked = await readLayout(wled.targets[0].host);
+if (askable) {
+  asked = await readLayout(wled.targets[0].host, { port: WLED_WEB });
   if (asked) {
     strings = asked;
     count = asked.reduce((a, b) => a + b, 0);
@@ -149,7 +155,7 @@ const player = createPlayer((buf) => setFrame(buf)); // plays effects here, when
 // What is being played here is written down, so that if this program is stopped and started again
 // (a restart, a new version, the laptop waking badly) the lights carry on as they were, with the
 // phone that asked still asleep in a pocket.
-const PLAY_FILE = process.env.PLAY_FILE || path.join(ROOT, `.last-play-${PORT}.json`);
+const PLAY_FILE = process.env.PLAY_FILE || path.join(DATA, `.last-play-${PORT}.json`);
 const lastPlay = {}; // the last request, whole
 const sentOnce = {}; // the layout, letters and map points, which a phone sends once and afterwards only names
 let saving = null;
@@ -192,6 +198,58 @@ function resumePlay() {
     console.log(`Could not carry on with what was playing (${err.message})`);
   }
 }
+
+// ---- nobody home ----
+//
+// With the lights' controller switched off there is nobody to show anything to. So nothing is
+// worked out and nothing is sent: this program sits idle but for a knock on the controller's door
+// every few seconds, and carries on with whatever it was playing when the door is answered.
+// (A simulator page that is open is somebody to show things to, so frames are made for it.)
+// ALWAYS_ON=1 turns this off, for a controller whose door cannot be knocked on.
+const KNOCK_MS = { on: 10000, off: 5000 };
+const MISSES = 3; // unanswered knocks in a row before the lights are taken to be off
+const watching = wled && process.env.ALWAYS_ON !== '1';
+let lightsOn = true;
+// (Asked about its lights just now and gave no answer: one more unanswered knock settles it.)
+let missed = askable && !asked ? MISSES - 1 : 0;
+let knocking = false;
+let nextKnock = null;
+
+function settle() {
+  player.rest(watching && !lightsOn && !listeners.size);
+}
+
+async function knock() {
+  if (!watching || knocking) return;
+  knocking = true;
+  clearTimeout(nextKnock);
+  const here = (await Promise.all(wled.targets.map((t) => answers(t.host, { port: WLED_WEB })))).some(Boolean);
+  knocking = false;
+  if (here) {
+    missed = 0;
+    if (!lightsOn) {
+      lightsOn = true;
+      console.log('The lights are back on: carrying on.');
+      // (Never yet heard how the lights are set up, because they were off when this started: ask now.)
+      if (askable && !asked) {
+        asked = await readLayout(wled.targets[0].host, { port: WLED_WEB });
+        if (asked) setLayout(asked.reduce((a, b) => a + b, 0), asked);
+      }
+      wled.wake();
+      settle();
+    }
+  } else if (lightsOn && ++missed >= MISSES) {
+    lightsOn = false;
+    console.log('The lights\' controller is not answering, so it is taken to be switched off: resting until it is back.');
+    wled.rest();
+    settle();
+  }
+  nextKnock = setTimeout(knock, lightsOn ? KNOCK_MS.on : KNOCK_MS.off);
+}
+// Something has been asked for while resting: look at once whether the lights have come on.
+const stir = () => {
+  if (watching && !lightsOn) knock();
+};
 
 function setLayout(n, list) {
   const resized = n !== count;
@@ -272,7 +330,11 @@ async function handle(req, res) {
     emit(res, 'config', { count, strings });
     emit(res, 'frame', frame.toString('base64'));
     listeners.add(res);
-    req.on('close', () => listeners.delete(res));
+    settle();
+    req.on('close', () => {
+      listeners.delete(res);
+      settle();
+    });
     return;
   }
 
@@ -314,6 +376,7 @@ async function handle(req, res) {
     if (req.headers['x-take'] || !driver || (!player.playing && Date.now() - driverSeen > 10000)) driver = client;
     if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
     driverSeen = Date.now();
+    stir();
     note(pace.arrived, performance.now());
     const made = Number(req.headers['x-t']);
     if (player.playing) {
@@ -338,7 +401,7 @@ async function handle(req, res) {
   }
 
   // Play an effect here instead of having the phone send every frame: see player.js.
-  if (route === 'GET /api/play') return json(res, 200, { key: player.key, driver });
+  if (route === 'GET /api/play') return json(res, 200, { key: player.key, driver, resting: !lightsOn });
   if (route === 'GET /api/playing') return json(res, 200, player.now || {});
   if (route === 'POST /api/play') {
     const body = JSON.parse(await readBody(req, 8e6));
@@ -346,6 +409,7 @@ async function handle(req, res) {
     if (req.headers['x-take'] || !driver || (!player.playing && Date.now() - driverSeen > 10000)) driver = client;
     if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
     driverSeen = Date.now();
+    stir();
     try {
       clearBeat();
       playN = Number(req.headers['x-n']) || 0;
@@ -397,7 +461,7 @@ async function handle(req, res) {
   // A film of a scan, sent by the phone so a scan that went badly can be studied afterwards.
   const film = req.method === 'POST' && /^\/api\/recording\/(\d+\.(mp4|webm|json))$/.exec(url.pathname);
   if (film) {
-    const dir = path.join(ROOT, 'recordings');
+    const dir = path.join(DATA, 'recordings');
     fs.mkdirSync(dir, { recursive: true });
     const body = await readBody(req, 6e7);
     fs.writeFileSync(path.join(dir, film[1]), body);
@@ -468,12 +532,23 @@ function lanAddresses() {
 }
 
 // Phones only allow camera access over https, so make a self-signed certificate once.
+// In a container the addresses seen here are not the ones phones use, so CERT_NAMES lists those:
+// the machine's address on the network, and any name it goes by ("192.168.1.20,nas.local").
+const CERT_NAMES = (process.env.CERT_NAMES || '').split(',').map((s) => s.trim()).filter(Boolean);
 function loadCert(ips) {
   const keyFile = path.join(CERT_DIR, 'key.pem');
   const certFile = path.join(CERT_DIR, 'cert.pem');
-  if (!fs.existsSync(keyFile) || !fs.existsSync(certFile)) {
+  const namesFile = path.join(CERT_DIR, 'names.txt');
+  // A certificate is made once and kept, so a phone is asked to accept it only once; a new one is
+  // made only if the names asked for have changed.
+  let namesWere = '';
+  try {
+    namesWere = fs.readFileSync(namesFile, 'utf8');
+  } catch {}
+  if (!fs.existsSync(keyFile) || !fs.existsSync(certFile) || namesWere !== CERT_NAMES.join(',')) {
     fs.mkdirSync(CERT_DIR, { recursive: true });
-    const san = ['DNS:localhost', 'IP:127.0.0.1', ...ips.map((ip) => `IP:${ip}`)].join(',');
+    const named = CERT_NAMES.map((name) => `${net.isIP(name) ? 'IP' : 'DNS'}:${name}`);
+    const san = [...new Set(['DNS:localhost', 'IP:127.0.0.1', ...ips.map((ip) => `IP:${ip}`), ...named])].join(',');
     execFileSync(
       'openssl',
       ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
@@ -481,6 +556,7 @@ function loadCert(ips) {
         '-subj', '/CN=smartlights', '-addext', `subjectAltName=${san}`],
       { stdio: 'ignore' },
     );
+    fs.writeFileSync(namesFile, CERT_NAMES.join(','));
   }
   return { key: fs.readFileSync(keyFile), cert: fs.readFileSync(certFile) };
 }
@@ -497,13 +573,28 @@ if (wled) {
     console.log(`Real lights:      WLED at ${t.host}, lights ${t.start + 1} to ${last}`);
   }
   if (asked) console.log(`                  ${count} lights, as set in the controller${strings.length > 1 ? ` (strings of ${strings.join(', ')})` : ''}`);
-  else if (!process.env.LEDS && !process.env.STRINGS && wled.targets.length === 1 && wled.targets[0].count === Infinity) {
-    console.log(`                  The controller did not answer, so assuming ${count} lights. Check the address, or set LEDS=<number>.`);
+  else if (askable) {
+    console.log(`                  The controller did not answer, so assuming ${count} lights until it does. Check the address, or set LEDS=<number>.`);
   }
   wled.send(frame);
 }
 
 resumePlay();
+if (watching) knock();
+
+// Asked to stop (as a container is, when it is stopped or replaced): write down what is playing
+// first, so the next start carries on with it.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, () => {
+    if (saving && lastPlay.body) {
+      try {
+        fs.writeFileSync(PLAY_FILE, JSON.stringify(lastPlay));
+      } catch {}
+    }
+    process.exit(0);
+  });
+}
+
 http.createServer(listener).listen(PORT, () => {
   console.log(`Simulator:        http://localhost:${PORT}/sim`);
   console.log(`All in one (lab): http://localhost:${PORT}/lab`);
@@ -511,7 +602,7 @@ http.createServer(listener).listen(PORT, () => {
 
 try {
   https.createServer(loadCert(ips), listener).listen(TLS_PORT, () => {
-    for (const ip of ips) console.log(`Phone app:        https://${ip}:${TLS_PORT}/`);
+    for (const name of CERT_NAMES.length ? CERT_NAMES : ips) console.log(`Phone app:        https://${name}:${TLS_PORT}/`);
   });
 } catch (err) {
   console.log(`No https, so phones cannot use the camera (${err.message})`);

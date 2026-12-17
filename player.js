@@ -34,6 +34,7 @@ export function createPlayer(show) {
   let glyphsKey = null;
   let ink = null; // 4 bytes a light: the drawing's colour, and how solidly it covers the light
   let since = 0;
+  let resting = false; // nobody to show anything to: what is playing is kept, and no frames are made
   let table = null; // { key, list }: the patterns on the phone's map, for drifting among
   let walk = null; // a drift: { id, at(seconds), start (by the clock here), tweak }
 
@@ -66,8 +67,20 @@ export function createPlayer(show) {
   }
 
   return {
+    // Whether an effect is being played here (even while resting), and whether frames are being made.
     get playing() {
+      return !!playing;
+    },
+    get running() {
       return !!timer;
+    },
+    // Rest (make no frames, but keep what is playing) or carry on.
+    rest(yes) {
+      resting = !!yes;
+      if (resting) {
+        clearInterval(timer);
+        timer = null;
+      } else if (playing && !timer) timer = setInterval(tick, FRAME_MS);
     },
     get key() {
       return playing?.key ?? null;
@@ -155,7 +168,7 @@ export function createPlayer(show) {
         },
         brightness: Math.min(1, Math.max(0, Number(body.brightness ?? 1))),
       };
-      if (!timer) {
+      if (!timer && !resting) {
         since = performance.now();
         timer = setInterval(tick, FRAME_MS);
       }

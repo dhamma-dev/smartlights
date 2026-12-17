@@ -1,0 +1,26 @@
+# The smart-lights server as a small container: Node, the one package the pages need (three.js,
+# which the server hands to the browser), and openssl to make the https certificate that phones
+# insist on before they allow the camera.
+
+# The packages are fetched on the machine doing the build, whatever kind of machine the image is
+# for: there is nothing in them to compile. (three.js's own source tree is not served, so it goes.)
+FROM --platform=$BUILDPLATFORM node:26-alpine AS packages
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && rm -rf node_modules/three/src
+
+FROM node:26-alpine
+RUN apk add --no-cache openssl && mkdir /data && chown node:node /data
+WORKDIR /app
+# Everything the server saves (scans, the certificate, what was last playing) goes in /data.
+ENV NODE_ENV=production DATA_DIR=/data
+COPY --from=packages /app/node_modules ./node_modules
+COPY package.json server.js player.js wled.js ./
+COPY public ./public
+USER node
+VOLUME /data
+# 8443: the phone app (https). 8080: the same without https, and the simulator at /sim.
+EXPOSE 8080 8443
+HEALTHCHECK --interval=60s --timeout=5s --start-period=20s \
+  CMD wget -q -O /dev/null http://127.0.0.1:${PORT:-8080}/api/config || exit 1
+CMD ["node", "server.js"]
