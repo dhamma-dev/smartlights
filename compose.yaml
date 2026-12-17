@@ -1,9 +1,13 @@
-# Smart lights on a NAS, or any machine with Docker:
+# Smart lights on a NAS, or any machine with Docker.
 #
-#   docker compose up -d
+# As a Portainer stack: Stacks > Add stack, then either paste this file into the web editor, or
+# choose Repository and give https://github.com/dhamma-dev/smartlights with the compose path
+# compose.yaml. The settings below can be given under "Environment variables" without touching
+# this file: WLED, CERT_NAMES, HTTPS_PORT, HTTP_PORT.
 #
-# then open https://<this machine's address>:8443 on the phone (accept the certificate once).
-# To move to a newer image:  docker compose pull && docker compose up -d
+# By hand:  docker compose up -d
+#
+# Then open https://<this machine's address>:8443 on the phone (accept the certificate once).
 
 services:
   smartlights:
@@ -12,13 +16,15 @@ services:
     restart: unless-stopped
     environment:
       # The WLED controller's address on the network.
-      WLED: 192.168.1.83
+      WLED: ${WLED:-192.168.1.83}
       # This machine's address on the network, and any name it goes by, so the https certificate
-      # matches what the phone is asked to open. Example: "192.168.1.20,nas.local"
-      # CERT_NAMES: 192.168.1.20
+      # matches what the phone is asked to open. Example: 192.168.1.20,nas.local
+      CERT_NAMES: ${CERT_NAMES:-}
     ports:
-      - "8443:8443" # the phone app (https, which phones need before they allow the camera)
-      - "8080:8080" # the same without https, and the simulator at /sim
+      # The phone app (https, which phones need before they allow the camera).
+      - "${HTTPS_PORT:-8443}:8443"
+      # The same without https, and the simulator at /sim.
+      - "${HTTP_PORT:-8080}:8080"
     volumes:
       - smartlights-data:/data # scans, the certificate, and what was last playing
 

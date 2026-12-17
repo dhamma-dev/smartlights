@@ -10,13 +10,23 @@ The image is built by GitHub from this repository, for Intel/AMD and ARM machine
 ghcr.io/dhamma-dev/smartlights:latest
 ```
 
+### As a Portainer stack
+
+1. Stacks, then Add stack. Name it `smartlights`.
+2. Either paste [compose.yaml](compose.yaml) into the web editor, or choose Repository and give `https://github.com/dhamma-dev/smartlights` with the compose path `compose.yaml`.
+3. Under Environment variables, set `WLED` to the controller's address and `CERT_NAMES` to the NAS's address. If the NAS already uses port 8443 or 8080, set `HTTPS_PORT` or `HTTP_PORT` to free ones.
+4. Deploy the stack.
+5. On the phone, open `https://<the NAS's address>:8443` and accept the certificate (once).
+
+To move to a newer image, recreate the container with re-pulling the image switched on. Whatever was playing carries on.
+
+### By hand
+
 1. Copy [compose.yaml](compose.yaml) to the NAS and set `WLED` to the controller's address.
 2. `docker compose up -d`
 3. On the phone, open `https://<the NAS's address>:8443` and accept the certificate (once).
 
-While this repository is private so is the image, and the NAS has to sign in to fetch it: `docker login ghcr.io` with your GitHub name and a token that may read packages.
-
-To move to a newer image: `docker compose pull && docker compose up -d`. Whatever was playing carries on.
+To move to a newer image: `docker compose pull && docker compose up -d`.
 
 ### Settings
 
@@ -25,6 +35,7 @@ To move to a newer image: `docker compose pull && docker compose up -d`. Whateve
 | `WLED` | The controller's address. Several controllers: `192.168.1.50:300,192.168.1.51:200` (address:lights). Without it there are only simulated lights. |
 | `CERT_NAMES` | The NAS's address, and any name it goes by, for the https certificate: `192.168.1.20,nas.local`. |
 | `LEDS`, `STRINGS` | How many lights, and how many on each string (`STRINGS=50,50,100`), if the controller should not be asked. |
+| `HTTPS_PORT`, `HTTP_PORT` | In the compose file only: the ports on the NAS, 8443 and 8080 unless set. |
 | `PORT`, `TLS_PORT` | The ports inside the container: 8080 and 8443. |
 | `ALWAYS_ON=1` | Never rest (see below). |
 | `WLED_PORT`, `WLED_HTTP_PORT` | The controller's ports for frames (4048) and for its own web page (80), if they were changed. |
@@ -35,7 +46,13 @@ If the controller stops answering (three knocks on its web port, ten seconds apa
 
 ### What is kept
 
-Everything the server saves is in `/data` (the `smartlights-data` volume): the scans (`calibration.json`), the https certificate, and what was last playing. To bring scans over from another machine:
+Everything the server saves is in `/data` (the `smartlights-data` volume): the scans (`calibration.json`), the https certificate, and what was last playing. To bring scans over from another machine that is running the server, over the network:
+
+```
+node tools/copy-scans.mjs http://<the other machine>:8080 http://<the NAS>:8080
+```
+
+or by copying the file in:
 
 ```
 docker cp calibration.json smartlights:/data/calibration.json
