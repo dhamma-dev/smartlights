@@ -18,7 +18,9 @@ ghcr.io/dhamma-dev/smartlights:latest
 4. Deploy the stack.
 5. On the phone, open `https://<the NAS's address>:8443` and accept the certificate (once).
 
-To move to a newer image, recreate the container with re-pulling the image switched on. Whatever was playing carries on.
+To move to a newer image: under Images, pull `ghcr.io/dhamma-dev/smartlights:latest`, then redeploy the stack (not the container's own Recreate, which copies the old container's settings). Whatever was playing carries on.
+
+`http://<the NAS's address>:8080/api/health` says which build is running, whether it can save, and whether https is up.
 
 ### By hand
 
