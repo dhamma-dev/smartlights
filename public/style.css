@@ -22,7 +22,8 @@ nav button.on { background: #2b3340; }
 select { font: inherit; color: inherit; background: #1a1e26; border: 1px solid #2a303b;
   border-radius: 8px; padding: 8px 10px; min-width: 0; max-width: 100%; }
 .grow select { flex: 1; }
-#views[hidden] { display: none; }
+#views[hidden], #maps[hidden] { display: none; }
+#maps { flex-basis: 100%; } /* the choice of map takes a line of its own, above the viewpoints */
 button, .file { font: inherit; color: inherit; background: #1a1e26; border: 1px solid #2a303b;
   border-radius: 8px; padding: 8px 12px; cursor: pointer; }
 button:disabled { opacity: 0.4; cursor: default; }

@@ -294,18 +294,23 @@ function setLayout(n, list) {
 
 // ---- saved viewpoints ----
 
-function loadViews() {
+// The scans file: every saved viewpoint, and which map each set of lights is using.
+function loadSaved() {
   try {
     const saved = JSON.parse(fs.readFileSync(CAL_FILE, 'utf8'));
-    if (Array.isArray(saved.views)) return saved.views;
+    if (Array.isArray(saved.views)) return saved;
     // A file from before there were several viewpoints holds just one calibration.
-    if (saved.points) return [{ id: 'first', name: 'Viewpoint 1', ...saved }];
+    if (saved.points) return { views: [{ id: 'first', name: 'Viewpoint 1', ...saved }] };
   } catch {}
-  return [];
+  return { views: [] };
+}
+
+function loadViews() {
+  return loadSaved().views;
 }
 
 function saveViews(views) {
-  fs.writeFileSync(CAL_FILE, JSON.stringify({ views }));
+  fs.writeFileSync(CAL_FILE, JSON.stringify({ ...loadSaved(), views }));
 }
 
 // ---- http ----
@@ -488,17 +493,53 @@ async function handle(req, res) {
     return json(res, 200, { ok: true });
   }
 
+  // Which map the lights are using: one whole scan, or the separate viewpoints together. Kept
+  // here, by number of lights, so every phone and page agrees.
+  if (route === 'GET /api/use') return json(res, 200, loadSaved().use || {});
+
+  if (route === 'POST /api/use') {
+    const body = JSON.parse(await readBody(req, 1e4));
+    const saved = loadSaved();
+    saved.use = { ...saved.use, [String(body.count)]: body.map ? String(body.map).slice(0, 60) : undefined };
+    fs.writeFileSync(CAL_FILE, JSON.stringify(saved));
+    return json(res, 200, { ok: true });
+  }
+
   // A film of a scan, sent by the phone so a scan that went badly can be studied afterwards.
-  const film = req.method === 'POST' && /^\/api\/recording\/(\d+\.(mp4|webm|json))$/.exec(url.pathname);
-  if (film) {
-    const dir = path.join(DATA, 'recordings');
-    fs.mkdirSync(dir, { recursive: true });
-    const body = await readBody(req, 6e7);
-    fs.writeFileSync(path.join(dir, film[1]), body);
+  const film = /^\/api\/recording\/(\d+\.(mp4|webm|json))$/.exec(url.pathname);
+  const films = path.join(DATA, 'recordings');
+  if (film && req.method === 'POST') {
+    fs.mkdirSync(films, { recursive: true });
+    const body = await readBody(req, 2e8);
+    fs.writeFileSync(path.join(films, film[1]), body);
     console.log('[recording]', film[1], body.length, 'bytes');
     res.writeHead(204);
     res.end();
     return;
+  }
+  // Studying them means getting them off this machine: list them, fetch one, and remove it once
+  // it has been fetched, so films of the room do not pile up here.
+  if (route === 'GET /api/recordings') {
+    let names = [];
+    try {
+      names = fs.readdirSync(films).filter((name) => /^\d+\.(mp4|webm|json)$/.test(name));
+    } catch {}
+    return json(res, 200, names.sort().map((name) => ({ name, bytes: fs.statSync(path.join(films, name)).size })));
+  }
+  if (film && req.method === 'GET') {
+    const file = path.join(films, film[1]);
+    if (!fs.existsSync(file)) return json(res, 404, { error: 'no such recording' });
+    res.writeHead(200, {
+      'Content-Type': film[2] === 'json' ? 'application/json' : `video/${film[2]}`,
+      'Content-Length': fs.statSync(file).size,
+      'Cache-Control': 'no-store',
+    });
+    fs.createReadStream(file).pipe(res);
+    return;
+  }
+  if (film && req.method === 'DELETE') {
+    fs.rmSync(path.join(films, film[1]), { force: true });
+    return json(res, 200, { ok: true });
   }
 
   if (route === 'POST /api/log') {
