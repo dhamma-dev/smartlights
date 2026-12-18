@@ -14,3 +14,5 @@ captures/
 .last-play-*.json
 # Recordings of the lights made with other apps, to check scans against: large, and pictures of the room.
 truth/
+# Recordings from the phone, as the user saves them: large, and pictures of the room.
+phonescans/
