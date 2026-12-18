@@ -1,21 +1,31 @@
-// The new scan, first cut. A walk round the lights is filmed while they blink their codes, and the
-// phone's motion sensors are read alongside: which way it is turned, and how fast it is turning.
-// Knowing how the camera is turned from the phone itself, rather than working it out from the
-// lights, is what the new scan is built on.
+// The new scan. A walk round the lights while they blink their codes, with the phone's own account
+// of how it is turned read alongside. Knowing the camera's turning from the phone, rather than
+// working it out from the lights, is what makes the map a single sum (place.js) with nothing to
+// guess: every followed dot is placed, the dots are woven into lights (weave.js), and the lights
+// turn green on screen as they are placed, so the walk is a matter of painting them all in.
 //
-// For now it only gathers: the lights found in every picture, the motion readings, when each step
-// of the pattern was sent, and a film of the walk. All of it goes to the server, and the map is
-// worked out from it afterwards. The parts here that find the lights are the ones the finished
-// scan will use live.
+// What the phone saw (the dots in every picture, the motion readings, when each step of the
+// pattern was sent; no pictures) is also handed to the server, so that a scan that went badly can
+// be looked into afterwards.
 
 import { codeword, sleep } from './coded.js';
-import { bitsFor } from './scan.js';
+import { createTurning } from './turning.js';
+import { createFollower } from './follow.js';
+import { standing } from './place.js';
+import { weavePlain, asLayout } from './weave.js';
+import { flatten } from './angle.js';
 
 const HOLD = 130; // milliseconds each step of the pattern is shown
 const LONGEST = 150000; // the walk is stopped after this long
-// How bright the lights are driven, turn about by round: nobody yet knows which this camera
-// reads best. Red is driven harder because cameras see it more weakly than blue.
-const LEVELS = [{ red: 0.5, blue: 0.25 }, { red: 0.28, blue: 0.18 }];
+// How bright the lights are driven. Red is driven harder because cameras see it more weakly than
+// blue. (On the first real walk, 18 Dec, this level showed a third more lights than a dimmer one.)
+const LEVEL = { red: 0.5, blue: 0.25 };
+// The camera's focal length as a share of the picture's longer side: the main camera of an iPhone
+// filming at 16:9, measured on that walk. Being a tenth out moves the lights by a millimetre.
+const FOCAL = 0.674;
+const CAMERA_LAG = 30; // milliseconds the pictures run behind the motion readings (measured likewise)
+const SOLVE_EVERY = 2000; // milliseconds between workings-out of the map during the walk
+const READ_EVERY = 500; // and between readings of the codes of the dots being followed
 
 // Phones hand out motion readings only if asked during a tap, so this is called first thing in
 // the button's handler. Resolves to what was answered for turning and for movement.
@@ -29,11 +39,14 @@ export function askMotion() {
 }
 
 // Every reading the phone gives while this is on, timed on the page's own clock.
-function watchMotion() {
+function watchMotion(heard) {
   const turned = []; // [time, alpha, beta, gamma, compass heading or null]
   const moved = []; // [time, turning rate x3 (deg/s), pull with gravity x3, pull without x3 (m/s2), interval]
   const r = (v, k) => (v === null || v === undefined ? null : Math.round(v * k) / k);
-  const onTurn = (e) => turned.push([r(e.timeStamp, 10), r(e.alpha, 100), r(e.beta, 100), r(e.gamma, 100), r(e.webkitCompassHeading, 10)]);
+  const onTurn = (e) => {
+    turned.push([r(e.timeStamp, 10), r(e.alpha, 100), r(e.beta, 100), r(e.gamma, 100), r(e.webkitCompassHeading, 10)]);
+    heard(e.timeStamp, e.alpha, e.beta, e.gamma);
+  };
   const onMove = (e) => {
     const t = e.rotationRate || {};
     const g = e.accelerationIncludingGravity || {};
@@ -121,15 +134,15 @@ export function createCoreFinder(W, H, { white = 185, biggest = 500, across = 70
 }
 
 // The pattern: all red, all blue, then every bit of each light's code as red-or-blue followed by
-// its opposite. The same as the walk-around scan's plain round, so it reads the same way.
+// its opposite.
 function patternFor(count) {
-  const bits = bitsFor(count);
   const words = Array.from({ length: count }, (_, i) => codeword(i));
-  const paint = (isRed) => (level) => {
+  const bits = 32 - Math.clz32(words.reduce((all, w) => all | w, 0));
+  const paint = (isRed) => {
     const buf = new Uint8Array(count * 3);
     for (let i = 0; i < count; i++) {
-      if (isRed(i)) buf[i * 3] = Math.round(255 * level.red);
-      else buf[i * 3 + 2] = Math.round(255 * level.blue);
+      if (isRed(i)) buf[i * 3] = Math.round(255 * LEVEL.red);
+      else buf[i * 3 + 2] = Math.round(255 * LEVEL.blue);
     }
     return buf;
   };
@@ -138,31 +151,6 @@ function patternFor(count) {
     steps.push(paint((i) => (words[i] >> bit) & 1), paint((i) => !((words[i] >> bit) & 1)));
   }
   return { bits, steps };
-}
-
-// Films the walk, where the browser can.
-function film(video) {
-  try {
-    const type = ['video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
-    if (!type) return null;
-    const recorder = new MediaRecorder(video.srcObject, { mimeType: type, videoBitsPerSecond: 5e6 });
-    const parts = [];
-    let began = 0;
-    recorder.ondataavailable = (e) => e.data.size && parts.push(e.data);
-    recorder.onstart = () => (began = performance.now());
-    const stopped = new Promise((done) => (recorder.onstop = done));
-    recorder.start();
-    return {
-      type,
-      async stop() {
-        if (recorder.state !== 'inactive') recorder.stop();
-        await stopped;
-        return { blob: new Blob(parts, { type }), began };
-      },
-    };
-  } catch {
-    return null;
-  }
 }
 
 // What is known of the camera in use: its name, what it is set to, and what could be set.
@@ -180,128 +168,262 @@ async function cameraNotes(video) {
   return notes;
 }
 
-// motion: the promise askMotion() gave. until: resolves when the walk is finished by hand.
-export async function record({ video, count, sendFrame, signal, until, onStatus, onProgress, motion }) {
-  const asked = await motion;
-  const W = Math.min(720, video.videoWidth);
-  const H = Math.round((W * video.videoHeight) / video.videoWidth);
-  const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  const find = createCoreFinder(W, H);
-  const { bits, steps } = patternFor(count);
-  const notes = {
-    kind: 'new scan, first cut',
-    agent: navigator.userAgent,
-    count, bits, hold: HOLD, levels: LEVELS,
-    video: [video.videoWidth, video.videoHeight],
-    picture: [W, H],
-    screen: { angle: screen.orientation?.angle ?? null, type: screen.orientation?.type ?? null, ratio: devicePixelRatio },
-    camera: await cameraNotes(video),
-    motionAsked: asked,
-    clock: { origin: performance.timeOrigin, wall: Date.now(), now: performance.now() },
-  };
-  const sensors = watchMotion();
-  const recorder = film(video);
-  const sent = []; // [round, step, when asked, when answered]
-  const frames = []; // per picture: when, the browser's notes on it, time spent, the lights found
-  let going = true;
-  let failure = null;
-
-  const player = (async () => {
-    try {
-      let due = performance.now();
-      for (let round = 0; going; round++) {
-        const level = LEVELS[round % LEVELS.length];
-        for (let s = 0; s < steps.length && going; s++) {
-          const wait = due - performance.now();
-          if (wait > 0) await sleep(wait);
-          const before = performance.now();
-          await sendFrame(steps[s](level));
-          sent.push([round, s, Math.round(before * 10) / 10, Math.round(performance.now() * 10) / 10]);
-          due = Math.max(due + HOLD, performance.now() + HOLD * 0.5);
-        }
-      }
-    } catch (err) {
-      failure = err;
-    }
-  })();
-
-  // One picture: found lights and all.
-  const picture = () =>
-    new Promise((resolve) => {
-      let done = false;
-      const take = (now, meta) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        const began = performance.now();
-        ctx.drawImage(video, 0, 0, W, H);
-        const lights = find(ctx.getImageData(0, 0, W, H).data);
-        const flat = [];
-        for (const l of lights) flat.push(Math.round(l[0] * 10), Math.round(l[1] * 10), l[2], Math.round(l[3]), Math.round(l[4] * 100));
-        const r = (v) => (typeof v === 'number' ? Math.round(v * 10) / 10 : null);
-        frames.push([r(now), r(meta?.presentationTime), r(meta?.mediaTime * 1000), r(meta?.captureTime), meta?.presentedFrames ?? null, r(performance.now() - began), flat]);
-        resolve(lights);
-      };
-      const timer = setTimeout(() => take(performance.now(), null), 250);
-      video.requestVideoFrameCallback?.(take);
-    });
-
-  let walking = true;
-  until.then(() => (walking = false));
-  const started = performance.now();
-  onStatus('Walk slowly round the lights, as far round as you can get, then tap Finish. Reach round the back if you cannot walk there.');
-  let stopped = null;
+// The map is worked out off the page's own thread where the browser allows, so the pictures keep
+// being followed meanwhile; otherwise on the page, between pictures.
+function createSolver() {
+  let worker = null;
   try {
-    while (walking && performance.now() - started < LONGEST) {
-      if (signal?.aborted) throw new Error('Scan cancelled');
-      if (failure) throw failure;
-      const lights = await picture();
-      onProgress({
-        seconds: (performance.now() - started) / 1000,
-        longest: LONGEST / 1000,
-        // Ringed bright: a white centre with colour round it. Faint: white, but no colour to speak of.
-        points: lights.map((l) => ({ x: l[0] / W, y: l[1] / H, seen: true, state: l[4] < 0.2 ? 'new' : 'done' })),
-      });
-    }
-  } catch (err) {
-    stopped = err;
+    worker = new Worker(new URL('./weave-worker.js', import.meta.url), { type: 'module' });
+  } catch {
+    worker = null;
   }
-  going = false;
-  await player;
-  const readings = sensors.stop();
-  const made = await recorder?.stop();
-  if (stopped) throw stopped; // cancelled or broken off: nothing is kept
-  Object.assign(notes, { seconds: Math.round((performance.now() - started) / 100) / 10, sent, frames, ...readings });
-  notes.film = made ? { type: recorder.type, began: Math.round(made.began * 10) / 10, bytes: made.blob.size } : null;
-  await send(notes, made, onStatus);
-  const spent = frames.map((f) => f[5]).sort((x, y) => x - y);
+  const waiting = new Map(); // id -> { job, done }
+  let asked = 0;
+  const here = (job) => new Promise((done) => setTimeout(() => done(weavePlain(job)), 0));
+  if (worker) {
+    worker.onmessage = ({ data }) => {
+      waiting.get(data.id)?.done(data.made);
+      waiting.delete(data.id);
+    };
+    // A worker that cannot start (an old browser): do what was asked of it here instead.
+    worker.onerror = () => {
+      worker = null;
+      for (const { job, done } of waiting.values()) here(job).then(done);
+      waiting.clear();
+    };
+  }
   return {
-    seconds: notes.seconds,
-    pictures: frames.length,
-    // (A computer with no such sensors sends one empty reading of each kind.)
-    turned: readings.turned.filter((r) => r[2] !== null).length,
-    moved: readings.moved.filter((r) => r[1] !== null || r[4] !== null).length,
-    asked,
-    filmed: made ? made.blob.size : 0,
-    typical: spent[spent.length >> 1] ?? 0,
-    lights: Math.max(0, ...frames.map((f) => f[6].length / 5)),
+    solve(job) {
+      if (!worker) return here(job);
+      const id = ++asked;
+      return new Promise((done) => {
+        waiting.set(id, { job, done });
+        worker.postMessage({ id, job });
+      });
+    },
+    close() {
+      worker?.terminate();
+    },
   };
 }
 
-// Hands it all to the server: the notes, then the film.
-async function send(notes, made, onStatus) {
-  const name = Date.now();
-  const post = async (ext, body, what) => {
-    const res = await fetch(`/api/recording/${name}.${ext}`, { method: 'POST', body }).catch((err) => ({ ok: false, status: err.message }));
-    if (!res.ok) throw new Error(`The ${what} could not be sent to the server (${res.status}). Nothing was kept; try again.`);
+// motion: the promise askMotion() gave. until: resolves when the walk is finished by hand.
+// replay: a recording of an earlier walk (as this hands to the server), to be gone through again
+//   in place of the camera, the lights and the motion readings; replay.speed sets how fast.
+// Returns { count, aspect, points, solved, seen, seconds, pictures }: a viewpoint from where the
+// walk began (aspect, points) and the map itself (solved: { points, sure, pictures, seconds }).
+export async function newScan({ video, count, sendFrame, signal, until, onStatus, onProgress, motion, replay = null }) {
+  const asked = replay ? ['replayed', 'replayed'] : await motion;
+  const W = replay ? replay.picture[0] : Math.min(720, video.videoWidth);
+  const H = replay ? replay.picture[1] : Math.round((W * video.videoHeight) / video.videoWidth);
+  const screenAngle = replay ? replay.screen?.angle || 0 : screen.orientation?.angle || 0;
+  const turning = createTurning({ screenAngle, keep: replay ? Infinity : 4000 });
+  const follower = createFollower({ width: W, height: H, focal: FOCAL * Math.max(W, H), count, hold: HOLD });
+  const { bits, steps } = patternFor(count);
+  const solver = createSolver();
+  let map = null; // the last working-out of the map
+  let placed = new Set(); // the lights placed in it
+  let stood = null; // where the camera last stood in that map, and when
+  let readAt = 0;
+  let solving = false;
+  let solvedAt = performance.now();
+
+  // Reads the codes and works the map out from one picture in every `every`.
+  const work = async (every, all = true) => {
+    const read = follower.read(all);
+    const job = follower.sightings(every);
+    const made = job.sightings.length ? await solver.solve({ sightings: job.sightings, turning: job.turning, lightOf: [...job.lightOf], sizeOf: [...job.sizeOf], count }) : null;
+    return { made, read };
   };
-  onStatus('Sending the readings…');
-  await post('json', JSON.stringify(notes), 'readings');
-  if (made) {
-    onStatus(`Sending the film (${Math.round(made.blob.size / 1e6)} MB)…`);
-    await post(made.blob.type.includes('mp4') ? 'mp4' : 'webm', made.blob, 'film');
+  // One picture's dots in; what to draw over it out. Once some lights are placed, the camera's own
+  // spot can be told from the placed ones in view, and then every placed light is drawn where it
+  // is, in green, followed just now or not: the lights are painted in as the walk goes on. Dots
+  // followed that are no placed light are amber (code read, not placed yet) or faint (not read).
+  const focal = FOCAL * Math.max(W, H);
+  const feed = (time, dots) => {
+    const R = turning.at(time - CAMERA_LAG);
+    const live = follower.picture(time, R, dots);
+    const now = performance.now();
+    if (now - readAt > READ_EVERY && follower.pictures > 60) {
+      follower.read(false);
+      readAt = performance.now();
+    }
+    if (!solving && now - solvedAt > SOLVE_EVERY && follower.pictures > 90) {
+      solving = true;
+      work(Math.max(8, Math.ceil(follower.pictures / 200)), false)
+        .then(({ made }) => {
+          if (!made) return;
+          map = made;
+          stood = null; // each working-out has its own frame
+          placed = new Set(made.lights.flatMap((l, i) => (l.how === 'seen' ? [i] : [])));
+        })
+        .catch(() => {})
+        .finally(() => {
+          solving = false;
+          solvedAt = performance.now();
+        });
+    }
+    const is = (d) => d.light !== null && placed.has(d.light);
+    const points = [];
+    let camera = null;
+    if (map && R) {
+      const known = live.filter(is);
+      const dirs = known.map((d) => {
+        const v = [(d.x - W / 2) / focal, (d.y - H / 2) / focal, 1];
+        const n = Math.hypot(...v);
+        return [0, 3, 6].map((r) => (R[r] * v[0] + R[r + 1] * v[1] + R[r + 2] * v[2]) / n);
+      });
+      camera = standing(known.map((d) => map.lights[d.light].at), dirs);
+      // For a moment after the placed lights are lost from view, the last spot will do.
+      if (camera) stood = { camera, at: now };
+      else if (stood && now - stood.at < 400) camera = stood.camera;
+    }
+    if (camera) {
+      for (const i of placed) {
+        const v = map.lights[i].at.map((x, c) => x - camera.at[c]);
+        const p = [0, 1, 2].map((c) => R[c] * v[0] + R[c + 3] * v[1] + R[c + 6] * v[2]); // back into the camera's frame
+        if (!(p[2] > 0.05)) continue;
+        const x = ((focal * p[0]) / p[2] + W / 2) / W;
+        const y = ((focal * p[1]) / p[2] + H / 2) / H;
+        if (x > 0 && x < 1 && y > 0 && y < 1) points.push({ x, y, seen: true, state: 'done' });
+      }
+    }
+    for (const d of live) {
+      if (camera && is(d)) continue; // drawn already, where the map has it
+      points.push({ x: d.x / W, y: d.y / H, seen: true, state: d.light === null ? 'new' : is(d) ? 'done' : 'more' });
+    }
+    return points;
+  };
+  const show = (points, seconds) => onProgress({ points, placed: placed.size, seconds, longest: LONGEST / 1000 });
+  const SAY = 'Walk slowly round the lights, as far round as you can get. They turn green as they are placed: go back over any that stay amber or bare, then tap Finish.';
+
+  const notes = {
+    kind: 'new scan', agent: navigator.userAgent, count, bits, hold: HOLD, level: LEVEL, focal: FOCAL,
+    picture: [W, H], screen: { angle: screenAngle, type: screen.orientation?.type ?? null, ratio: devicePixelRatio },
+    motionAsked: asked, clock: { origin: performance.timeOrigin, wall: Date.now(), now: performance.now() },
+  };
+  let seconds = 0;
+  let stopped = null;
+
+  if (replay) {
+    for (const r of replay.turned) turning.add(r[0], r[1], r[2], r[3]);
+    for (const [round, step, , answered] of replay.sent) follower.step(round * steps.length + step, answered);
+    onStatus('Going through a recorded walk again…');
+    const speed = replay.speed || 4;
+    const began = performance.now();
+    const first = replay.frames[0]?.[0] ?? 0;
+    for (const f of replay.frames) {
+      if (signal?.aborted) throw new Error('Scan cancelled');
+      const wait = (f[0] - first) / speed - (performance.now() - began);
+      if (wait > 0) await sleep(wait);
+      const dots = [];
+      for (let i = 0; i < f[6].length; i += 5) dots.push([f[6][i] / 10, f[6][i + 1] / 10, f[6][i + 2], f[6][i + 3], f[6][i + 4] / 100]);
+      seconds = (f[0] - first) / 1000;
+      show(feed(f[1] ?? f[0], dots), seconds);
+    }
+  } else {
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const find = createCoreFinder(W, H);
+    Object.assign(notes, { video: [video.videoWidth, video.videoHeight], camera: await cameraNotes(video) });
+    const sensors = watchMotion((time, alpha, beta, gamma) => turning.add(time, alpha, beta, gamma));
+    const sent = []; // [round, step, when asked, when answered]
+    const frames = []; // per picture: when, the browser's notes on it, time spent, the lights found
+    let going = true;
+    let failure = null;
+    const player = (async () => {
+      try {
+        let due = performance.now();
+        for (let round = 0; going; round++) {
+          for (let s = 0; s < steps.length && going; s++) {
+            const wait = due - performance.now();
+            if (wait > 0) await sleep(wait);
+            const before = performance.now();
+            await sendFrame(steps[s]);
+            const after = performance.now();
+            sent.push([round, s, Math.round(before * 10) / 10, Math.round(after * 10) / 10]);
+            follower.step(round * steps.length + s, after);
+            due = Math.max(due + HOLD, performance.now() + HOLD * 0.5);
+          }
+        }
+      } catch (err) {
+        failure = err;
+      }
+    })();
+
+    // One picture: found lights and all.
+    const picture = () =>
+      new Promise((resolve) => {
+        let done = false;
+        const take = (now, meta) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          const began = performance.now();
+          ctx.drawImage(video, 0, 0, W, H);
+          const lights = find(ctx.getImageData(0, 0, W, H).data);
+          const flat = [];
+          for (const l of lights) flat.push(Math.round(l[0] * 10), Math.round(l[1] * 10), l[2], Math.round(l[3]), Math.round(l[4] * 100));
+          const r = (v) => (typeof v === 'number' ? Math.round(v * 10) / 10 : null);
+          frames.push([r(now), r(meta?.presentationTime), r(meta?.mediaTime * 1000), r(meta?.captureTime), meta?.presentedFrames ?? null, r(performance.now() - began), flat]);
+          resolve({ time: meta?.presentationTime ?? now, lights });
+        };
+        const timer = setTimeout(() => take(performance.now(), null), 250);
+        video.requestVideoFrameCallback?.(take);
+      });
+
+    let walking = true;
+    until.then(() => (walking = false));
+    const started = performance.now();
+    onStatus(SAY);
+    try {
+      while (walking && performance.now() - started < LONGEST) {
+        if (signal?.aborted) throw new Error('Scan cancelled');
+        if (failure) throw failure;
+        const { time, lights } = await picture();
+        seconds = (performance.now() - started) / 1000;
+        if (seconds > 1.5 && !turning.readings) {
+          throw new Error(`The phone is giving no motion readings, which this scan needs (it answered "${asked.join(', ')}"). Close this tab, open the page afresh, and tap Allow when it asks about motion.`);
+        }
+        show(feed(time, lights), seconds);
+      }
+    } catch (err) {
+      stopped = err;
+    }
+    going = false;
+    await player;
+    Object.assign(notes, { seconds: Math.round(seconds * 10) / 10, sent, frames, ...sensors.stop() });
   }
+  if (stopped) {
+    solver.close();
+    throw stopped; // cancelled or broken off: nothing is kept
+  }
+
+  onStatus('Working out the map…');
+  for (let waited = 0; solving && waited < 100; waited++) await sleep(50);
+  const { made, read } = await work(Math.max(4, Math.ceil(follower.pictures / 450))).catch(() => ({ made: null, read: null }));
+  solver.close();
+  Object.assign(notes, { read, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
+  if (!replay) send(notes).catch(() => {}); // for looking into afterwards; the scan does not wait on it
+  if (!read || !(read.fit > 0.3)) {
+    throw new Error('The lights could not be seen blinking their pattern. Check they are on and in the picture, and that the room is not too bright, then scan again.');
+  }
+  if (!made || made.seen < Math.min(10, count / 2)) {
+    throw new Error(`Only ${made?.seen ?? 0} of ${count} lights could be placed. Each light has to be seen from more than one side: walk further round, slowly, keeping the lights in the picture, and scan again.`);
+  }
+  const layout = asLayout(made);
+  const flat = flatten(layout.points, layout.sure, [0, 0]);
+  const short = (v) => Math.round(v * 1e4) / 1e4;
+  return {
+    count, aspect: flat.aspect, points: flat.points,
+    solved: { points: layout.points.map((p) => p.map(short)), sure: layout.sure, pictures: follower.pictures, seconds: Math.round(seconds) },
+    seen: made.seen, seconds, pictures: follower.pictures,
+  };
+}
+
+// Hands what the phone saw to the server.
+async function send(notes) {
+  await fetch(`/api/recording/${Date.now()}.json`, { method: 'POST', body: JSON.stringify(notes) });
 }

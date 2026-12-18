@@ -98,20 +98,94 @@ function pinned(sightings, world, { least = 3, spread = 6 } = {}) {
 //   number), and the direction the point was seen in, in the camera's own frame.
 // turning: for each picture, the nine numbers (row by row) of the rotation that takes the camera's
 //   frame to the world's.
-// Returns { cameras: Map picture -> [x, y, z], points: Map point -> { at: [x, y, z], seen, miss },
-//   angle } or null. The size of it all is set by the points being, on average, one unit from
-//   the camera; the first picture used is the origin. `miss` is each point's typical miss in
-//   degrees, `angle` the same over everything.
-export function place(sightings, turning, { rounds = 4, soft = 0.4, least = 3, spread = 6 } = {}) {
+// Returns { cameras: Map picture -> [x, y, z], points: Map point -> { at: [x, y, z], seen, miss,
+//   away }, angle, sightings } or null. The size of it all is set by the points being, on average, one
+//   unit from the camera; the first picture used is the origin. `miss` is each point's typical
+//   miss in degrees, `angle` the same over everything, `away` how far the point was from the
+//   camera, typically, when it was seen.
+//
+// If the sightings fall into parts that share no point (the camera swung away and came back to
+// lights it then followed afresh), this is the largest part. placeParts gives them all.
+export function place(sightings, turning, options) {
+  return placeParts(sightings, turning, options)[0] ?? null;
+}
+
+// Every part that can be solved, the largest first. Each has its own origin and its own size, but
+// all share the world's directions, so one part sits in another's frame after a change of size and
+// a shift alone.
+//
+// A walk held together at some moment by only a few points is cut there (`tie`: how many points
+// must carry it from one picture to the next). Three or four points would fix the two sides to
+// each other on paper, but badly: one glint among them and one side sits centimetres out. The
+// two sides are better laid together afterwards by everything they share (see weave.js). A point
+// that crosses a cut is solved once on each side, so the same point can turn up in two parts.
+export function placeParts(sightings, turning, { rounds = 4, soft = 0.4, least = 3, spread = 6, tie = 8 } = {}) {
   const world = sightings.map((s) => {
     const R = turning[s[0]];
     const v = [R[0] * s[2] + R[1] * s[3] + R[2] * s[4], R[3] * s[2] + R[4] * s[3] + R[5] * s[4], R[6] * s[2] + R[7] * s[3] + R[8] * s[4]];
     const n = Math.hypot(...v);
     return [v[0] / n, v[1] / n, v[2] / n];
   });
-  const ok = pinned(sightings, world, { least, spread });
-  const used = [];
-  sightings.forEach((s, n) => ok[n] && used.push(n));
+  let ok = pinned(sightings, world, { least, spread });
+  let keyed = sightings;
+  const original = new Map(); // what each point solved here is called outside
+  const stretch = stretches(sightings, ok, tie);
+  if (stretch) {
+    keyed = sightings.map((s) => {
+      const key = `${s[1]}|${stretch.get(s[0]) ?? 0}`;
+      original.set(key, s[1]);
+      return [s[0], key, s[2], s[3], s[4]];
+    });
+    ok = pinned(keyed, world, { least, spread });
+  }
+  // Pictures and points that are tied together, directly or through others, make a part.
+  const root = new Map();
+  const find = (x) => {
+    let r = x;
+    while (root.get(r) !== r) r = root.get(r);
+    while (root.get(x) !== r) [x] = [root.get(x), root.set(x, r)];
+    return r;
+  };
+  const node = (x) => (root.has(x) ? find(x) : root.set(x, x) && x);
+  keyed.forEach((s, n) => ok[n] && root.set(node(`c${s[0]}`), node(`p${s[1]}`)));
+  const groups = new Map();
+  keyed.forEach((s, n) => {
+    if (!ok[n]) return;
+    const r = find(`c${s[0]}`);
+    (groups.get(r) || groups.set(r, []).get(r)).push(n);
+  });
+  return [...groups.values()]
+    .sort((a, b) => b.length - a.length)
+    .map((used) => solvePart(keyed, world, used, { rounds, soft }, (key) => (original.has(key) ? original.get(key) : key)))
+    .filter(Boolean);
+}
+
+// Where the walk is held together by fewer than `tie` points, it is cut. Returns Map picture ->
+// which stretch it is in, or null if there is nowhere to cut.
+function stretches(sightings, ok, tie) {
+  if (!(tie > 0)) return null;
+  const pictures = [...new Set(sightings.filter((s, n) => ok[n]).map((s) => s[0]))].sort((a, b) => a - b);
+  const order = new Map(pictures.map((p, i) => [p, i]));
+  const first = new Map();
+  const last = new Map();
+  sightings.forEach((s, n) => {
+    if (!ok[n]) return;
+    const i = order.get(s[0]);
+    if (!(first.get(s[1]) <= i)) first.set(s[1], i);
+    if (!(last.get(s[1]) >= i)) last.set(s[1], i);
+  });
+  const carried = new Int32Array(pictures.length); // points seen both at or before picture i and after it
+  for (const [id, a] of first) for (let i = a; i < last.get(id); i++) carried[i]++;
+  const stretch = new Map();
+  let now = 0;
+  pictures.forEach((p, i) => {
+    if (i && carried[i - 1] < tie) now++;
+    stretch.set(p, now);
+  });
+  return now ? stretch : null;
+}
+
+function solvePart(sightings, world, used, { rounds, soft }, nameOf) {
   if (used.length < 6) return null;
   const pictures = [...new Set(used.map((n) => sightings[n][0]))].sort((a, b) => a - b);
   const pointIds = [...new Set(used.map((n) => sightings[n][1]))];
@@ -244,7 +318,78 @@ export function place(sightings, turning, { rounds = 4, soft = 0.4, least = 3, s
   const deg = 180 / Math.PI;
   return {
     cameras: new Map(pictures.map((p, i) => [p, C[i]])),
-    points: new Map(pointIds.map((id, p) => [id, { at: X[p], seen: ofPoint[p].length, miss: middle(ofPoint[p].map((m) => ang[m])) * deg }])),
+    points: new Map(pointIds.map((id, p) => [nameOf(id), {
+      at: X[p],
+      seen: ofPoint[p].length,
+      miss: middle(ofPoint[p].map((m) => ang[m])) * deg,
+      away: middle(ofPoint[p].map((m) => Math.hypot(X[p][0] - C[cam[m] + 1][0], X[p][1] - C[cam[m] + 1][1], X[p][2] - C[cam[m] + 1][2]))),
+    }])),
     angle: middle(Array.from(ang)) * deg,
+    sightings: M,
   };
+}
+
+// Where the camera stands, from points whose places are known and the directions (in the world's
+// frame) in which it sees them: the spot that lies nearest those lines of sight.
+// Not every sighting is of the point itself: some are of its image in a window, or of a glint
+// beside it, and the images agree with one another (on a camera behind the glass). So spots are
+// tried from two sightings at a time, and the one most sightings agree with is settled on.
+// at: [[x, y, z]], dirs: unit vectors, one for each. Returns { at, agree } or null if fewer than
+// `need` sightings agree to within about `soft` degrees.
+export function standing(at, dirs, { soft = 1, need = 3, tries = 80 } = {}) {
+  const n = at.length;
+  if (n < need || n < 2) return null;
+  const gate = (1.5 * soft * Math.PI) / 180;
+  const nearest = (ids) => {
+    const A = [0, 0, 0, 0, 0, 0];
+    const b = [0, 0, 0];
+    for (const i of ids) {
+      const [x, y, z] = dirs[i];
+      const M = [1 - x * x, -x * y, -x * z, 1 - y * y, -y * z, 1 - z * z];
+      for (let k = 0; k < 6; k++) A[k] += M[k];
+      const add = times3(M, at[i]);
+      b[0] += add[0]; b[1] += add[1]; b[2] += add[2];
+    }
+    const inv = inverse3(A);
+    return inv && times3(inv, b);
+  };
+  const agreeing = (c) => {
+    const ids = [];
+    for (let i = 0; i < n; i++) {
+      const v = [at[i][0] - c[0], at[i][1] - c[1], at[i][2] - c[2]];
+      const along = dot(v, dirs[i]);
+      const off = Math.hypot(v[0] - along * dirs[i][0], v[1] - along * dirs[i][1], v[2] - along * dirs[i][2]);
+      if (along > 0 && Math.atan2(off, along) < gate) ids.push(i);
+    }
+    return ids;
+  };
+  let best = [];
+  const pairs = (n * (n - 1)) / 2;
+  for (let t = 0; t < Math.min(tries, pairs); t++) {
+    // Every pair when there are few; otherwise a spread of them.
+    let i;
+    let j;
+    if (pairs <= tries) {
+      i = 0;
+      for (let left = t; left >= n - 1 - i; i++) left -= n - 1 - i;
+      let before = 0;
+      for (let k = 0; k < i; k++) before += n - 1 - k;
+      j = i + 1 + (t - before);
+    } else {
+      i = (t * 7) % n;
+      j = (i + 1 + ((t * 13) % (n - 1))) % n;
+    }
+    if (dot(dirs[i], dirs[j]) > 0.9995) continue; // nearly one line of sight: no fix to be had
+    const c = nearest([i, j]);
+    if (!c) continue;
+    const ids = agreeing(c);
+    if (ids.length > best.length) best = ids;
+  }
+  let c = null;
+  for (let again = 0; again < 2 && best.length >= need; again++) {
+    c = nearest(best);
+    if (!c) return null;
+    best = agreeing(c);
+  }
+  return c && best.length >= need ? { at: c, agree: best.length } : null;
 }

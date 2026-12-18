@@ -3,7 +3,7 @@
 
 import { calibrate } from './calibrate.js';
 import { scan } from './scan.js';
-import { askMotion, record } from './newscan.js';
+import { askMotion, newScan } from './newscan.js';
 import { reconstruct } from './space.js';
 import { compare } from './compare.js';
 import { createEngine, PALETTES, buildPalette, brushStops, mixPalettes } from './fx-core.js';
@@ -15,6 +15,9 @@ import { turn, flatten, pickAngle } from './angle.js';
 
 const $ = (s) => document.querySelector(s);
 const LAB = new URLSearchParams(location.search).get('cam') === 'sim';
+// ?replay=<name of a recording on the server>: the new scan goes through that recorded walk again
+// in place of the camera, which is how it is tried out without a phone. &speed= sets how fast.
+const REPLAY = new URLSearchParams(location.search).get('replay');
 const PW = 480; // paint canvas width in pixels
 
 const stage = $('#stage');
@@ -173,8 +176,8 @@ function refresh() {
   $('#btn-calibrate').disabled = !video.srcObject || state.busy;
   $('#btn-scan').disabled = !video.srcObject || state.busy;
   $('#btn-scan').hidden = state.scanning;
-  $('#btn-record').disabled = !video.srcObject || state.busy;
-  $('#btn-record').hidden = state.scanning;
+  $('#btn-paint').disabled = (!video.srcObject && !REPLAY) || state.busy;
+  $('#btn-paint').hidden = state.scanning;
   $('#btn-calibrate').hidden = state.scanning;
   $('#btn-finish').hidden = !state.scanning;
   $('#btn-camera').hidden = !!video.srcObject || state.busy;
@@ -401,10 +404,11 @@ async function runCalibration(walk = false) {
   }
 }
 
-// The new scan, first cut (newscan.js): films a walk round the lights while they blink their
-// codes, with the phone's motion readings alongside, and hands it all to the server. It makes no
-// map yet, and changes none.
-async function runRecording(motion) {
+// The new scan (newscan.js): a walk round the lights while they blink their codes, with the phone's
+// motion readings alongside. The lights turn green on screen as they are placed. It is saved as a
+// map of its own, and never takes the place of another.
+// With REPLAY the walk is not made but gone through again from what a phone recorded.
+async function runPaint(motion) {
   abort = new AbortController();
   state.busy = true;
   state.scanning = true;
@@ -414,27 +418,47 @@ async function runRecording(motion) {
   const awake = await navigator.wakeLock?.request('screen').catch(() => null);
   leftMidRun = false;
   try {
-    await ensureCamera();
+    const replay = REPLAY ? await getJSON(`/api/recording/${REPLAY}.json`) : null;
+    if (replay) replay.speed = Number(new URLSearchParams(location.search).get('speed')) || 4;
+    else await ensureCamera();
     const config = await getJSON('/api/config');
-    const made = await record({
-      video, count: config.count, sendFrame, signal: abort.signal, onStatus: say, motion,
+    state.strings = config.strings;
+    if (config.count !== state.count) {
+      state.count = config.count;
+      state.viewId = null;
+      await loadViews();
+    }
+    const made = await newScan({
+      video, count: state.count, sendFrame, signal: abort.signal, onStatus: say, motion, replay,
       until: new Promise((done) => (finishWalk = done)),
       onProgress(now) {
         state.preview = now.points;
-        $('#progress').value = now.seconds / now.longest;
+        $('#progress').value = now.placed / state.count;
+        if (now.placed !== shownPlaced) say(`${(shownPlaced = now.placed)} of ${state.count} lights placed. Walk slowly round, as far as you can get; go back over any that are not green, then tap Finish.`);
         drawOverlay();
       },
     });
-    const sensed = made.turned && made.moved
-      ? `${made.turned + made.moved} motion readings`
-      : `NO motion readings (the phone answered "${made.asked.join(', ')}": close this tab, open the page afresh and tap Allow when it asks about motion)`;
-    say(`Recorded ${Math.round(made.seconds)} seconds and sent it: ${made.pictures} pictures, up to ${made.lights} lights in one, ${sensed}, ` +
-      (made.filmed ? `a film of ${Math.round(made.filmed / 1e6)} MB.` : 'no film (this browser cannot make one).') +
-      ' The map in use is unchanged.');
+    let number = wholeMaps().length + 1;
+    while (state.views.some((v) => v.name === `Scan ${number}`)) number++;
+    const view = { name: `Scan ${number}`, count: made.count, aspect: made.aspect, points: made.points, solved: made.solved };
+    const res = await fetch('/api/views', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(view) });
+    view.id = (await res.json()).id;
+    drawings.delete(view.id);
+    await loadViews();
+    const others = mapsNow().length > 1;
+    await useMap(view.id);
+    useView(view.id);
+    const rest = made.count - made.seen;
+    say(`Placed ${made.seen} of ${made.count} lights from a walk of ${Math.round(made.seconds)} seconds` +
+      (rest ? `; the other ${rest} are put on the wire between their neighbours` : '') +
+      `. Saved as "${view.name}", a map of its own.` + (others ? ' The map in use can be changed under Map.' : ''));
+    if (state.effect === 'none') setEffect('rainbow');
+    setTab('draw');
   } catch (err) {
-    say(leftMidRun ? 'The phone went to sleep or the page was left, so the recording was stopped. Start it again.' : err.message);
+    say(leftMidRun ? 'The phone went to sleep or the page was left, so the scan was stopped. Start it again.' : err.message);
     sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
   } finally {
+    shownPlaced = -1;
     state.busy = false;
     simCamera()?.only?.(false);
     simCamera()?.walk?.(false);
@@ -442,21 +466,22 @@ async function runRecording(motion) {
     $('#progress').value = 0;
     awake?.release().catch(() => {});
     refresh();
-    await restartCamera();
+    if (!REPLAY) await restartCamera();
   }
 }
+let shownPlaced = -1;
 
 // ---- viewpoints ----
 
 const simCamera = () => (LAB ? $('#simframe').contentWindow?.simCamera : null);
 
 // ---- maps ----
-// A scan that brings several spots with it (a walk round the lights) is a whole map of them by
-// itself. Still calibrations, one spot each, make a map together. The lights use one map at a
+// A scan made by walking round the lights is a whole map of them by itself: the new scan keeps
+// the lights' places as it worked them out (solved), the older one the spots it saw them from. Still calibrations, one spot each, make a map together. The lights use one map at a
 // time, and nothing from another is ever mixed into it: a scan that went badly cannot spoil a
 // good one, and going back to the good one is a choice in a list.
 const STILLS = 'stills';
-const isWhole = (v) => !v.pose?.angle && v.frames?.length > 0;
+const isWhole = (v) => !v.pose?.angle && (v.frames?.length > 0 || !!v.solved);
 function mapsNow() {
   const real = state.views.filter((v) => !v.pose?.angle);
   const maps = real.filter(isWhole).map((v) => ({ id: v.id, name: v.name, views: [v] }));
@@ -544,6 +569,16 @@ function updateSpace() {
   // Only the map in use. (Viewpoints chosen by turning the model, angle.js, are made from the
   // map and are not evidence for it.)
   const real = mapInUse()?.views || [];
+  // The new scan's map is kept ready-made.
+  const solved = real.length === 1 && real[0].solved;
+  if (solved && solved.points?.length === state.count) {
+    const located = solved.sure.filter(Boolean).length;
+    set({ points: solved.points, sure: solved.sure, located, views: solved.pictures, flat: false });
+    const rest = state.count - located;
+    tell(`3D map "${real[0].name}": ${located} of ${state.count} lights placed, from a walk of ${solved.seconds} seconds.` +
+      (rest ? ` The other ${rest} are put on the wire between their neighbours.` : ''));
+    return;
+  }
   // A walk-around scan brings several spots with it; a still calibration is one spot.
   // Several scans together bring hundreds of in-between pictures, more than is worth the wait:
   // an even share of each scan's is kept, up to a total.
@@ -1124,7 +1159,7 @@ $('#btn-camera').onclick = async () => {
 $('#btn-calibrate').onclick = () => runCalibration(false);
 $('#btn-scan').onclick = () => runCalibration(true);
 // (The phone hands out motion readings only if asked right in the tap.)
-$('#btn-record').onclick = () => runRecording(askMotion());
+$('#btn-paint').onclick = () => runPaint(REPLAY ? null : askMotion());
 $('#btn-finish').onclick = () => finishWalk?.();
 $('#btn-cancel').onclick = () => abort?.abort();
 
