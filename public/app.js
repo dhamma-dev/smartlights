@@ -477,9 +477,10 @@ const simCamera = () => (LAB ? $('#simframe').contentWindow?.simCamera : null);
 
 // ---- maps ----
 // A scan made by walking round the lights is a whole map of them by itself: the new scan keeps
-// the lights' places as it worked them out (solved), the older one the spots it saw them from. Still calibrations, one spot each, make a map together. The lights use one map at a
-// time, and nothing from another is ever mixed into it: a scan that went badly cannot spoil a
-// good one, and going back to the good one is a choice in a list.
+// the lights' places as it worked them out (solved), the older one the spots it saw them from.
+// Still calibrations, one spot each, make a map together. The lights use one map at a time, and
+// nothing from another is ever mixed into it: a scan that went badly cannot spoil a good one,
+// and going back to the good one is a choice in a list.
 const STILLS = 'stills';
 const isWhole = (v) => !v.pose?.angle && (v.frames?.length > 0 || !!v.solved);
 function mapsNow() {
