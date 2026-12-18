@@ -3,6 +3,7 @@
 
 import { calibrate } from './calibrate.js';
 import { scan } from './scan.js';
+import { askMotion, record } from './newscan.js';
 import { reconstruct } from './space.js';
 import { compare } from './compare.js';
 import { createEngine, PALETTES, buildPalette, brushStops, mixPalettes } from './fx-core.js';
@@ -35,6 +36,8 @@ const state = {
   brightness: 1,
   views: [], // saved viewpoints for this number of lights: { id, name, count, aspect, points, pose }
   viewId: null, // the viewpoint in use
+  mapId: null, // the map in use: a whole scan's id, or STILLS for the separate viewpoints together
+  mapKept: null, // the choice of map the server has on record
   points: null, // its light positions, 0..1 of the camera image
   preview: null, // positions found so far while calibrating
   tab: 'calibrate',
@@ -173,6 +176,8 @@ function refresh() {
   $('#btn-scan').hidden = state.scanning;
   $('#btn-capture').hidden = state.scanning;
   $('#btn-capture').disabled = !video.srcObject || state.busy;
+  $('#btn-record').disabled = !video.srcObject || state.busy;
+  $('#btn-record').hidden = state.scanning;
   $('#btn-calibrate').hidden = state.scanning;
   $('#btn-finish').hidden = !state.scanning;
   $('#btn-camera').hidden = !!video.srcObject || state.busy;
@@ -348,13 +353,16 @@ async function runCalibration(walk = false) {
           drawOverlay();
         },
       });
-    // Save it as a new viewpoint, or over the one chosen in the "save as" menu.
-    const replace = state.views.find((v) => v.id === $('#save-as').value);
-    let number = state.views.length + 1;
-    while (state.views.some((v) => v.name === `Viewpoint ${number}`)) number++;
+    // Save it as a new viewpoint, or over the one chosen in the "save as" menu. A walk-around
+    // scan is always saved as a new map of its own: it never takes the place of another.
+    const replace = walk ? null : state.views.find((v) => v.id === $('#save-as').value && !isWhole(v));
+    // A walk-around scan is a map, and named as one; a still calibration is a viewpoint.
+    const kind = walk ? 'Scan' : 'Viewpoint';
+    let number = (walk ? wholeMaps().length : state.views.length) + 1;
+    while (state.views.some((v) => v.name === `${kind} ${number}`)) number++;
     const view = {
       id: replace?.id,
-      name: replace?.name || `Viewpoint ${number}`,
+      name: replace?.name || `${kind} ${number}`,
       count: result.count, aspect: result.aspect, points: result.points, frames: result.frames, more: result.more,
       pose: simCamera()?.get(), // in the lab, where the simulator's camera was
     };
@@ -366,10 +374,13 @@ async function runCalibration(walk = false) {
     view.id = (await res.json()).id;
     drawings.delete(view.id);
     await loadViews();
+    const wasWhole = wholeMaps().length > (isWhole(view) ? 1 : 0);
+    await useMap(isWhole(view) ? view.id : STILLS);
     useView(view.id);
-    say(walk
-      ? `Recognised ${result.found} of ${result.count} lights from ${result.frames.length + 1} spots along the walk. Saved as "${view.name}".`
-      : `Found ${result.seen} of ${result.count} lights. Saved as "${view.name}".`);
+    say((walk
+      ? `Recognised ${result.found} of ${result.count} lights from ${result.frames.length + 1} spots along the walk. Saved as "${view.name}", a map of its own.`
+      : `Found ${result.seen} of ${result.count} lights. Saved as "${view.name}".`) +
+      (wasWhole ? ' The map in use can be changed back under Map.' : ''));
     if (state.effect === 'none') setEffect('rainbow');
     setTab('draw');
   } catch (err) {
@@ -443,23 +454,114 @@ async function runCapture() {
   }
 }
 
+// The new scan, first cut (newscan.js): films a walk round the lights while they blink their
+// codes, with the phone's motion readings alongside, and hands it all to the server. It makes no
+// map yet, and changes none.
+async function runRecording(motion) {
+  abort = new AbortController();
+  state.busy = true;
+  state.scanning = true;
+  simCamera()?.only?.(true);
+  state.preview = [];
+  refresh();
+  const awake = await navigator.wakeLock?.request('screen').catch(() => null);
+  leftMidRun = false;
+  try {
+    await ensureCamera();
+    const config = await getJSON('/api/config');
+    const made = await record({
+      video, count: config.count, sendFrame, signal: abort.signal, onStatus: say, motion,
+      until: new Promise((done) => (finishWalk = done)),
+      onProgress(now) {
+        state.preview = now.points;
+        $('#progress').value = now.seconds / now.longest;
+        drawOverlay();
+      },
+    });
+    const sensed = made.turned && made.moved
+      ? `${made.turned + made.moved} motion readings`
+      : `NO motion readings (the phone answered "${made.asked.join(', ')}": close this tab, open the page afresh and tap Allow when it asks about motion)`;
+    say(`Recorded ${Math.round(made.seconds)} seconds and sent it: ${made.pictures} pictures, up to ${made.lights} lights in one, ${sensed}, ` +
+      (made.filmed ? `a film of ${Math.round(made.filmed / 1e6)} MB.` : 'no film (this browser cannot make one).') +
+      ' The map in use is unchanged.');
+  } catch (err) {
+    say(leftMidRun ? 'The phone went to sleep or the page was left, so the recording was stopped. Start it again.' : err.message);
+    sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
+  } finally {
+    state.busy = false;
+    simCamera()?.only?.(false);
+    simCamera()?.walk?.(false);
+    state.scanning = false;
+    $('#progress').value = 0;
+    awake?.release().catch(() => {});
+    refresh();
+    await restartCamera();
+  }
+}
+
 // ---- viewpoints ----
 
 const simCamera = () => (LAB ? $('#simframe').contentWindow?.simCamera : null);
 
+// ---- maps ----
+// A scan that brings several spots with it (a walk round the lights) is a whole map of them by
+// itself. Still calibrations, one spot each, make a map together. The lights use one map at a
+// time, and nothing from another is ever mixed into it: a scan that went badly cannot spoil a
+// good one, and going back to the good one is a choice in a list.
+const STILLS = 'stills';
+const isWhole = (v) => !v.pose?.angle && v.frames?.length > 0;
+function mapsNow() {
+  const real = state.views.filter((v) => !v.pose?.angle);
+  const maps = real.filter(isWhole).map((v) => ({ id: v.id, name: v.name, views: [v] }));
+  const stills = real.filter((v) => !isWhole(v));
+  if (stills.length) maps.push({ id: STILLS, name: stills.length > 1 ? `Separate viewpoints (${stills.length})` : stills[0].name, views: stills });
+  return maps;
+}
+const wholeMaps = () => mapsNow().filter((m) => m.id !== STILLS);
+const mapInUse = () => mapsNow().find((m) => m.id === state.mapId) || null;
+// The viewpoints on offer: those of the map in use, and the angles chosen by turning its model.
+const viewsInUse = () => {
+  const mine = mapInUse()?.views || [];
+  return state.views.filter((v) => (v.pose?.angle ? !v.pose.map || v.pose.map === state.mapId : mine.includes(v)));
+};
+
+async function useMap(id) {
+  if (!mapsNow().some((m) => m.id === id)) return;
+  if (id !== state.mapKept) {
+    state.mapKept = id;
+    await fetch('/api/use', { method: 'POST', body: JSON.stringify({ count: state.count, map: id }) }).catch(() => {});
+  }
+  if (id === state.mapId) return;
+  state.mapId = id;
+  showViews();
+  updateSpace();
+  if (!viewsInUse().some((v) => v.id === state.viewId)) useView(viewsInUse()[0]?.id);
+}
+
 // Fetch the saved viewpoints and keep the ones made for the current number of lights.
 async function loadViews() {
-  state.views = (await getJSON('/api/views')).filter((v) => v.count === state.count);
-  const options = (select, first) => {
-    select.replaceChildren(...first, ...state.views.map((v) => new Option(v.name, v.id)));
-  };
-  options($('#view-select'), []);
-  options($('#save-as'), [new Option('Save as a new viewpoint', '')]);
-  for (const o of $('#save-as').options) if (o.value) o.textContent = `Replace "${o.textContent}"`;
-  $('#views').hidden = !state.views.length;
-  $('#save-as').hidden = !state.views.length;
-  $('#view-select').value = state.viewId || '';
+  const [views, use] = await Promise.all([getJSON('/api/views'), getJSON('/api/use').catch(() => ({}))]);
+  state.views = views.filter((v) => v.count === state.count);
+  // The map in use is the one chosen; failing that, the newest whole scan, or the stills.
+  const maps = mapsNow();
+  state.mapKept = use[state.count]; // what the server has down as the choice, if anything
+  state.mapId = (maps.find((m) => m.id === state.mapKept) || wholeMaps().pop() || maps[0])?.id || null;
+  showViews();
   updateSpace();
+}
+
+function showViews() {
+  const maps = mapsNow();
+  $('#map-select').replaceChildren(...maps.map((m) => new Option(m.name, m.id)));
+  $('#map-select').value = state.mapId || '';
+  $('#maps').hidden = maps.length < 2;
+  $('#view-select').replaceChildren(...viewsInUse().map((v) => new Option(v.name, v.id)));
+  // A calibration may be saved over another viewpoint, but never over a whole scan.
+  const stills = state.views.filter((v) => !isWhole(v));
+  $('#save-as').replaceChildren(new Option('Save as a new viewpoint', ''), ...stills.map((v) => new Option(`Replace "${v.name}"`, v.id)));
+  $('#views').hidden = !state.views.length;
+  $('#save-as').hidden = !stills.length;
+  $('#view-select').value = state.viewId || '';
 }
 
 // With two or more viewpoints, work out where the lights are in 3D (space.js). It takes a moment,
@@ -493,8 +595,9 @@ function updateSpace() {
     refresh();
     if (space && !space.flat) refreshAngles(space);
   };
-  // Viewpoints chosen by turning the model (angle.js) are made from the map, not evidence for it.
-  const real = state.views.filter((v) => !v.pose?.angle);
+  // Only the map in use. (Viewpoints chosen by turning the model, angle.js, are made from the
+  // map and are not evidence for it.)
+  const real = mapInUse()?.views || [];
   // A walk-around scan brings several spots with it; a still calibration is one spot.
   // Several scans together bring hundreds of in-between pictures, more than is worth the wait:
   // an even share of each scan's is kept, up to a total.
@@ -525,7 +628,8 @@ function updateSpace() {
     } else {
       set(space);
       const rest = state.count - space.located;
-      tell(`3D map: ${space.located} of ${state.count} lights located from ${space.views} pictures.` +
+      const name = wholeMaps().length && mapInUse()?.id !== STILLS ? ` "${mapInUse().name}"` : '';
+      tell(`3D map${name}: ${space.located} of ${state.count} lights located from ${space.views} pictures.` +
         (rest ? ` The other ${rest} are placed by guesswork along the string; a scan from another side fills them in.` : '') +
         checkAgainstSimulator(space));
       // The simulator's lights may still be settling when the page has just loaded: mark it again.
@@ -844,7 +948,7 @@ async function resync() {
   state.viewId = null;
   state.points = null;
   await loadViews();
-  useView(state.views[0]?.id);
+  useView(viewsInUse()[0]?.id);
   if (state.points && state.effect === 'none') {
     const before = EFFECTS.find((e) => e.id === fx.effect && !e.music);
     if (before) setEffect(before.id, { cut: true });
@@ -1078,6 +1182,8 @@ $('#btn-capture').onclick = () => {
   if (!state.space || state.space.flat || !state.space.focal) return say('Capturing the room needs the lights mapped in 3D first: use Scan in 3D, then come back to this.');
   runCapture();
 };
+// (The phone hands out motion readings only if asked right in the tap.)
+$('#btn-record').onclick = () => runRecording(askMotion());
 $('#btn-finish').onclick = () => finishWalk?.();
 $('#btn-cancel').onclick = () => abort?.abort();
 
@@ -1157,6 +1263,7 @@ $('#brightness').oninput = (e) => {
 };
 
 $('#view-select').onchange = (e) => useView(e.target.value);
+$('#map-select').onchange = (e) => useMap(e.target.value);
 // Turn: which way is up for the effects, from this viewpoint. Followed live while it is dragged,
 // and kept with the viewpoint when it is let go. Double-tap to set it straight again.
 const turnTo = (degrees, keep) => {
@@ -1201,7 +1308,7 @@ $('#view-angle').onclick = async () => {
   while (state.views.some((v) => v.name === `Angle ${number}`)) number++;
   const view = {
     id: replace?.id, name: replace?.name || `Angle ${number}`,
-    count: state.count, aspect: flat.aspect, points: flat.points, pose: { angle },
+    count: state.count, aspect: flat.aspect, points: flat.points, pose: { angle, map: state.mapId },
   };
   const res = await fetch('/api/views', {
     method: 'POST',
@@ -1224,12 +1331,12 @@ $('#view-rename').onclick = async () => {
 };
 $('#view-delete').onclick = async () => {
   const view = state.views.find((v) => v.id === state.viewId);
-  if (!view || !confirm(`Delete the viewpoint "${view.name}"?`)) return;
+  if (!view || !confirm(isWhole(view) ? `Delete the map "${view.name}"? The whole scan goes with it.` : `Delete the viewpoint "${view.name}"?`)) return;
   await fetch('/api/views/delete', { method: 'POST', body: JSON.stringify({ id: view.id }) });
   drawings.delete(view.id);
   state.viewId = null;
   await loadViews();
-  useView(state.views[0]?.id);
+  useView(viewsInUse()[0]?.id);
   if (!state.points) setTab('calibrate');
 };
 $('#image').onchange = async (e) => {
@@ -1270,7 +1377,7 @@ if (LAB) Object.assign(window, { labState: state, labFx: fx, labAudio: audio, la
 await loadViews();
 if (state.views.length) {
   const last = localStorage.getItem('viewpoint');
-  useView(state.views.some((v) => v.id === last) ? last : state.views[0].id);
+  useView(viewsInUse().some((v) => v.id === last) ? last : (viewsInUse()[0] || state.views[0]).id);
   say('Using a saved viewpoint. Calibrate again if the lights have moved, or from a new spot to add another.');
   if (lastEffect && state.effect === 'none') setEffect(lastEffect, { cut: true });
   setTab(lastEffect === 'morph' ? 'morph' : 'draw');
