@@ -469,6 +469,7 @@ async function handle(req, res) {
       count: body.count, aspect: body.aspect, points: body.points, pose: body.pose,
       frames: body.frames, // from a walk-around scan: the lights as seen from other spots along the walk
       more: body.more, // and from many in-between spots, used to refine the 3D map
+      solved: body.solved, // from the new scan: the lights' places as it worked them out
     };
     const at = views.findIndex((v) => v.id === view.id);
     if (at >= 0) views[at] = view;

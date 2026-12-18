@@ -1,0 +1,253 @@
+// One map of the lights from everything followed on a walk.
+//
+// place.js says where each followed dot is. A dot is not yet a light: a light's code is blinked
+// by its bulb, by the bulb's image in a window, and by glints off whatever is near it, and each
+// of those is followed as a dot of its own, afresh every time it comes back into view. Here they
+// are woven into one map:
+//   - parts of the walk that share no dot are laid on one another by the lights they share;
+//   - dots that claim one light and sit at one spot become a single point, and it is all solved
+//     again, now as one piece;
+//   - for each light, one of its points is chosen: the wire between neighbours is only so long,
+//     which rules out images and glints wherever a neighbour is known;
+//   - lights never seen are put on the wire between the ones that were.
+//
+// Nothing here touches the page, so it runs the same in a worker or in Node.
+
+import { placeParts } from './place.js';
+
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const far = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const middle = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
+
+// The change of size and the shift that best lay each pair's first point on its second.
+function lay(pairs) {
+  const n = pairs.length;
+  const mf = [0, 0, 0];
+  const mt = [0, 0, 0];
+  for (const [f, t] of pairs) for (let c = 0; c < 3; c++) (mf[c] += f[c] / n), (mt[c] += t[c] / n);
+  let up = 0;
+  let down = 0;
+  for (const [f, t] of pairs) {
+    const a = sub(f, mf);
+    up += dot(a, sub(t, mt));
+    down += dot(a, a);
+  }
+  if (!(down > 0) || !(up > 0)) return null;
+  const size = up / down;
+  return { size, shift: [mt[0] - size * mf[0], mt[1] - size * mf[1], mt[2] - size * mf[2]] };
+}
+const moved = (fit, p) => [fit.size * p[0] + fit.shift[0], fit.size * p[1] + fit.shift[1], fit.size * p[2] + fit.shift[2]];
+
+// Lays every part it can in the frame of the first, by the lights they share. A part shares the
+// world's directions with the rest already, so two shared lights fix it; more are asked for,
+// since a shared light may be a bulb in one part and its glint in the other.
+// near: how close two points must be to count as one, as a share of how far they are from the
+// camera (what the camera can tell apart goes by angle, not by centimetres).
+function join(parts, lightOf, sizeOf, { near, need }) {
+  const points = []; // { id, light, at, seen, miss, away }, in the common frame
+  const cameras = new Map();
+  const take = (part, fit) => {
+    for (const [id, p] of part.points) points.push({ id, light: lightOf.get(id), at: moved(fit, p.at), seen: p.seen, miss: p.miss, away: p.away * fit.size, weight: p.seen * (sizeOf?.get(id) ?? 1) });
+    for (const [k, c] of part.cameras) cameras.set(k, moved(fit, c));
+  };
+  take(parts[0], { size: 1, shift: [0, 0, 0] });
+  let rest = parts.slice(1);
+  while (rest.length) {
+    const byLight = new Map();
+    for (const p of points) (byLight.get(p.light) || byLight.set(p.light, []).get(p.light)).push(p);
+    let best = null;
+    for (const part of rest) {
+      // Every way a point of this part could be a point already in the frame.
+      const pairs = [];
+      for (const [id, p] of part.points) for (const q of byLight.get(lightOf.get(id)) || []) pairs.push([p.at, q.at, id, near * q.away]);
+      if (pairs.length < need) continue;
+      const count = (fit) => {
+        const hit = new Map(); // each of this part's points counts once, by its closest partner
+        for (const pair of pairs) {
+          const d = far(moved(fit, pair[0]), pair[1]);
+          if (d < pair[3] && !(hit.get(pair[2])?.[0] <= d)) hit.set(pair[2], [d, pair]);
+        }
+        return hit;
+      };
+      const stride = Math.max(1, Math.floor((pairs.length * pairs.length) / 2 / 4000));
+      let tries = 0;
+      for (let i = 0; i < pairs.length; i++) {
+        for (let j = i + 1; j < pairs.length; j++) {
+          if (tries++ % stride || pairs[i][2] === pairs[j][2]) continue;
+          const fit = lay([pairs[i], pairs[j]]);
+          if (!fit) continue;
+          // Two points fix the size and the shift only if the line between them points the same way in both.
+          if (far(moved(fit, pairs[i][0]), pairs[i][1]) > pairs[i][3]) continue;
+          const hit = count(fit);
+          if (hit.size >= need && (!best || hit.size > best.hit.size)) best = { part, hit };
+        }
+      }
+    }
+    if (!best) break;
+    // Settle it on everything that agreed, twice over.
+    let fit = lay([...best.hit.values()].map((h) => h[1]));
+    for (let again = 0; again < 2 && fit; again++) {
+      const pairs = [];
+      for (const [id, p] of best.part.points) for (const q of byLight.get(lightOf.get(id)) || []) if (far(moved(fit, p.at), q.at) < near * q.away) pairs.push([p.at, q.at]);
+      fit = pairs.length >= need ? lay(pairs) : null;
+    }
+    rest = rest.filter((p) => p !== best.part);
+    if (fit) take(best.part, fit);
+  }
+  return { points, cameras, left: rest };
+}
+
+// Dots of one light at one spot (see `near` above) are one thing. Returns which dot stands for each (Map dot -> dot)
+// and the groups themselves as points: { light, at, seen, weight, dots }.
+function gather(points, near) {
+  const lead = new Map(points.map((p) => [p.id, p.id]));
+  const find = (x) => {
+    while (lead.get(x) !== x) x = lead.get(x);
+    return x;
+  };
+  const byLight = new Map();
+  for (const p of points) (byLight.get(p.light) || byLight.set(p.light, []).get(p.light)).push(p);
+  for (const list of byLight.values()) {
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        if (far(list[i].at, list[j].at) < near * Math.min(list[i].away, list[j].away)) lead.set(find(list[j].id), find(list[i].id));
+      }
+    }
+  }
+  const groups = new Map();
+  for (const p of points) {
+    const to = find(p.id);
+    lead.set(p.id, to);
+    const g = groups.get(to) || groups.set(to, { light: p.light, at: [0, 0, 0], seen: 0, weight: 0, dots: new Set() }).get(to);
+    for (let c = 0; c < 3; c++) g.at[c] += p.at[c] * p.seen;
+    g.seen += p.seen;
+    g.weight += p.weight;
+    g.dots.add(p.id);
+  }
+  for (const g of groups.values()) g.at = g.at.map((v) => v / g.seen);
+  return { lead, groups: [...groups.values()] };
+}
+
+// One point for each light, or none: the best-seen points that the wire allows to be neighbours.
+// "Best seen" goes by how often a point was sighted and how big its dots were: a bulb's white
+// centre is bigger than a glint's, and seen more steadily.
+// Lights next to each other on the string are never further apart than the wire between them, and
+// how long that is shows in the map itself: it is a little over the usual gap between neighbours.
+function choose(points, count, { reach = 1.4, give = 0.15 }) {
+  const cands = Array.from({ length: count }, () => []);
+  for (const p of points) if (p.light >= 0 && p.light < count) cands[p.light].push(p);
+  for (const list of cands) list.sort((a, b) => b.weight - a.weight);
+  const gaps = [];
+  for (let i = 0; i + 1 < count; i++) if (cands[i].length && cands[i + 1].length) gaps.push(far(cands[i][0].at, cands[i + 1][0].at));
+  if (gaps.length < 5) return { chosen: new Map(cands.flatMap((list, i) => (list.length ? [[i, list[0]]] : []))), wire: null };
+  const usual = middle(gaps);
+  const wire = reach * usual;
+  const soft = give * usual;
+  // Along the string: the best run ending at each point.
+  const best = cands.map((list) => list.map(() => ({ value: 0, from: null })));
+  let end = null;
+  for (let i = 0; i < count; i++) {
+    cands[i].forEach((me, c) => {
+      const own = Math.log(1 + me.weight);
+      let value = own;
+      let from = null;
+      for (let k = 0; k < i; k++) {
+        cands[k].forEach((it, c2) => {
+          const over = Math.max(0, far(me.at, it.at) - wire * (i - k));
+          const v = best[k][c2].value + own - (over / soft) ** 2 / 2;
+          if (v > value) (value = v), (from = [k, c2]);
+        });
+      }
+      best[i][c] = { value, from };
+      if (!end || value > best[end[0]][end[1]].value) end = [i, c];
+    });
+  }
+  const chosen = new Map();
+  for (let at = end; at; at = best[at[0]][at[1]].from) chosen.set(at[0], cands[at[0]][at[1]]);
+  return { chosen, wire };
+}
+
+// sightings, turning: as place() takes them. lightOf: Map from each point to the light whose code
+// it blinked. count: how many lights there are. sizeOf (optional): Map from each point to how big
+// its dot usually was.
+// Returns { lights: [{ at, seen, how }] (how: 'seen' or 'guessed'; at is null if nothing at all
+//   is known), cameras: Map picture -> [x, y, z], seen, parts, joined, wire, angle } or null.
+// The frame is the world's that the turning was given in; the size is set by the lights being,
+// on average, about one unit from the camera.
+export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, ...options } = {}) {
+  let stands = new Map(); // dot -> the dot that stands for its group
+  const solve = () => {
+    const parts = placeParts(sightings.map((s) => [s[0], stands.get(s[1]) ?? s[1], s[2], s[3], s[4]]), turning, options);
+    return parts.length ? { parts, ...join(parts, lightOf, sizeOf, { near: joinNear, need }) } : null;
+  };
+  let frame = null;
+  let groups = null;
+  for (let pass = 0; pass <= passes; pass++) {
+    frame = solve();
+    if (!frame) return null;
+    const made = gather(frame.points, near);
+    groups = made.groups;
+    if (pass === passes) break;
+    let changed = 0;
+    const next = new Map(stands);
+    for (const [id, to] of stands) if (made.lead.has(to) && made.lead.get(to) !== to) next.set(id, made.lead.get(to)), changed++;
+    for (const [id, to] of made.lead) if (id !== to && !next.has(id)) next.set(id, to), changed++;
+    stands = next;
+    if (!changed) break;
+  }
+  const { parts } = frame;
+  const { chosen, wire } = choose(groups, count, {});
+  const lights = Array.from({ length: count }, (_, i) => (chosen.has(i) ? { at: chosen.get(i).at, seen: chosen.get(i).seen, how: 'seen' } : { at: null, seen: 0, how: 'guessed' }));
+  // The rest lie on the wire between the nearest lights that were seen, either side.
+  const known = [...chosen.keys()].sort((a, b) => a - b);
+  for (let i = 0; i < count && known.length; i++) {
+    if (lights[i].at) continue;
+    const before = known.filter((k) => k < i).pop();
+    const after = known.find((k) => k > i);
+    if (before === undefined) lights[i].at = [...lights[after].at];
+    else if (after === undefined) lights[i].at = [...lights[before].at];
+    else {
+      const t = (i - before) / (after - before);
+      lights[i].at = lights[before].at.map((v, c) => v + t * (lights[after].at[c] - v));
+    }
+  }
+  return {
+    lights,
+    cameras: frame.cameras,
+    points: groups.map((g) => ({ light: g.light, at: g.at, seen: g.seen, dots: g.dots.size })),
+    seen: chosen.size,
+    parts: parts.length,
+    joined: parts.length - frame.left.length,
+    wire,
+    angle: parts[0].angle,
+  };
+}
+
+// The same, to and from plain lists, as a worker needs: job is { sightings, turning, lightOf:
+// [[dot, light]], sizeOf: [[dot, size]], count }; the cameras come back as [[picture, [x, y, z]]].
+export function weavePlain(job) {
+  const made = weave(job.sightings, job.turning, new Map(job.lightOf), { count: job.count, sizeOf: job.sizeOf && new Map(job.sizeOf) });
+  return made && { lights: made.lights, cameras: [...made.cameras], seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle };
+}
+
+// The map as the rest of the app keeps one: x to the right, y up and z towards where the walk
+// began, centred, and scaled so that most lights lie within 1 of the middle.
+// made: what weave or weavePlain gave. Returns { points: [[x, y, z]], sure: [true if seen] }.
+export function asLayout(made) {
+  const seen = made.lights.filter((l) => l.how === 'seen').map((l) => l.at);
+  const centre = [0, 1, 2].map((c) => middle(seen.map((p) => p[c])));
+  const cameras = [...made.cameras].sort((a, b) => a[0] - b[0]);
+  const from = cameras.length ? sub(cameras[0][1], centre) : [1, 0, 0];
+  const level = Math.hypot(from[0], from[1]) || 1;
+  const z = level > 1e-9 ? [from[0] / level, from[1] / level] : [1, 0]; // the world's z is up: level is its x and y
+  const reach = seen.map((p) => far(p, centre)).sort((a, b) => a - b);
+  const size = reach[Math.min(reach.length - 1, Math.floor(reach.length * 0.95))] || 1;
+  return {
+    points: made.lights.map((l) => {
+      const p = sub(l.at, centre);
+      return [(-z[1] * p[0] + z[0] * p[1]) / size, p[2] / size, (z[0] * p[0] + z[1] * p[1]) / size];
+    }),
+    sure: made.lights.map((l) => l.how === 'seen'),
+  };
+}

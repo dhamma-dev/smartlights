@@ -1,6 +1,8 @@
-// Brings the scan recordings a server holds (films of a walk round the lights, and the readings
-// that go with them) over to this computer, and then removes them from the server, so films of
-// the room do not pile up there.
+// Brings the scan recordings a server holds over to this computer, and then removes them from the
+// server so they do not pile up there. Every new scan leaves one: what the phone saw (the dots in
+// each picture, the motion readings, when each step of the pattern was sent), for looking into a
+// scan that went badly, or going through it again with ?replay= on the page. (Older ones may have
+// a film with them.)
 //
 //   node tools/fetch-recordings.mjs <server> [folder] [--keep]
 //
