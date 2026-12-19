@@ -4,8 +4,11 @@
 // by its bulb, by the bulb's image in a window, and by glints off whatever is near it, and each
 // of those is followed as a dot of its own, afresh every time it comes back into view. Here they
 // are woven into one map:
+//   - dots that are no fixed thing at all (a glint of the sun, which slides as the camera moves)
+//     are left out;
 //   - parts of the walk that share no dot are laid on one another by the lights they share;
-//   - dots that claim one light and sit at one spot become a single point, and it is all solved
+//   - dots that claim one light and sit at one spot become a single point, and so do points of
+//     one light, seen from different sides, whose lines of sight cross; and it is all solved
 //     again, now as one piece;
 //   - a dot that could not be placed by itself, because the camera hardly moved while it was
 //     followed (someone standing in one spot and turning the phone), is taken for the point of
@@ -104,32 +107,99 @@ function join(parts, lightOf, sizeOf, { near, need }) {
 
 // Dots of one light at one spot (see `near` above) are one thing. Returns which dot stands for each (Map dot -> dot)
 // and the groups themselves as points: { light, at, seen, weight, dots }.
-function gather(points, near) {
+//
+// So are two points of one light whose lines of sight cross (raysOf: a point's lines of sight,
+// [[spot, direction, picture]]; same: how closely, in degrees; 0 for never). A bulb is followed
+// afresh each time the camera comes back to it, and a view held for a few seconds, from which
+// the camera then swings away, tells well where the bulb is across the line of sight and poorly
+// how far along it: the same bulb from two such views comes out as two points centimetres
+// apart, neither of them right, and never at one spot. But the lines of sight of both, taken
+// together, meet at one place. This is asked only of views that differ in direction (`apart`
+// degrees): from one direction, lying on one line shows nothing.
+// Lines of sight to two different things cross too, one time in three for a bulb and a glint
+// three centimetres from it. So the closest crossings are taken first, and two points that were
+// in the same pictures, apart, are never one thing, nor are two groups that hold such a pair:
+// once a bulb seen from here is one with the bulb seen from there, the glint beside it cannot
+// be. Such a group is put where all its lines of sight meet.
+function gather(points, near, raysOf = null, { same = 0, apart = 5 } = {}) {
   const lead = new Map(points.map((p) => [p.id, p.id]));
   const find = (x) => {
     while (lead.get(x) !== x) x = lead.get(x);
     return x;
+  };
+  const atOne = (a, b) => far(a.at, b.at) < near * Math.min(a.away, b.away);
+  const towards = (rays) => {
+    const sum = [0, 0, 0];
+    for (const ray of rays) for (let c = 0; c < 3; c++) sum[c] += ray[1][c];
+    const n = Math.hypot(...sum) || 1;
+    return [sum[0] / n, sum[1] / n, sum[2] / n];
+  };
+  // Where some lines of sight meet, if they do so in front of every one of them.
+  const met = (rays) => {
+    const at = rays.length >= 2 ? meeting(rays) : null;
+    return at && rays.every((ray) => dot(sub(at, ray[0]), ray[1]) > 0) ? at : null;
+  };
+  // How closely two points' lines of sight cross, in degrees, or null if that cannot be said.
+  const crossing = (a, b) => {
+    const mine = raysOf(a.id);
+    const its = raysOf(b.id);
+    if (mine.length < 3 || its.length < 3) return null;
+    if (dot(towards(mine), towards(its)) > Math.cos((apart * Math.PI) / 180)) return null;
+    const at = met([...mine, ...its]);
+    return at ? Math.max(middle(mine.map((ray) => off(ray, at))), middle(its.map((ray) => off(ray, at)))) : null;
   };
   const byLight = new Map();
   for (const p of points) (byLight.get(p.light) || byLight.set(p.light, []).get(p.light)).push(p);
   for (const list of byLight.values()) {
     for (let i = 0; i < list.length; i++) {
       for (let j = i + 1; j < list.length; j++) {
-        if (far(list[i].at, list[j].at) < near * Math.min(list[i].away, list[j].away)) lead.set(find(list[j].id), find(list[i].id));
+        if (atOne(list[i], list[j])) lead.set(find(list[j].id), find(list[i].id));
       }
+    }
+    if (!raysOf || !(same > 0) || list.length < 2) continue;
+    const crossings = [];
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        if (find(list[i].id) === find(list[j].id)) continue;
+        const miss = crossing(list[i], list[j]);
+        if (miss !== null && miss < same) crossings.push([miss, list[i].id, list[j].id]);
+      }
+    }
+    if (!crossings.length) continue;
+    const pictures = new Map(); // the pictures each group so far was seen in
+    for (const p of list) {
+      const to = find(p.id);
+      const mine = pictures.get(to) || pictures.set(to, new Set()).get(to);
+      for (const ray of raysOf(p.id)) mine.add(ray[2]);
+    }
+    for (const [, a, b] of crossings.sort((x, y) => x[0] - y[0])) {
+      const [to, from] = [find(a), find(b)];
+      if (to === from) continue;
+      const [mine, its] = [pictures.get(to), pictures.get(from)];
+      let both = 0;
+      for (const k of its) if (mine.has(k) && ++both >= 3) break;
+      if (both >= 3) continue;
+      lead.set(from, to);
+      for (const k of its) mine.add(k);
     }
   }
   const groups = new Map();
   for (const p of points) {
     const to = find(p.id);
     lead.set(p.id, to);
-    const g = groups.get(to) || groups.set(to, { id: to, light: p.light, at: [0, 0, 0], seen: 0, weight: 0, dots: new Set() }).get(to);
+    const g = groups.get(to) || groups.set(to, { id: to, light: p.light, at: [0, 0, 0], seen: 0, weight: 0, dots: new Set(), of: [] }).get(to);
     for (let c = 0; c < 3; c++) g.at[c] += p.at[c] * p.seen;
     g.seen += p.seen;
     g.weight += p.weight;
     g.dots.add(p.id);
+    g.of.push(p);
   }
-  for (const g of groups.values()) g.at = g.at.map((v) => v / g.seen);
+  for (const g of groups.values()) {
+    g.at = g.at.map((v) => v / g.seen);
+    const best = g.of.reduce((a, b) => (b.weight > a.weight ? b : a));
+    if (raysOf && g.of.some((p) => p !== best && !atOne(p, best))) g.at = met([...g.dots].flatMap(raysOf)) ?? best.at;
+    delete g.of;
+  }
   return { lead, groups: [...groups.values()] };
 }
 
@@ -207,8 +277,11 @@ function meeting(rays) {
 // it blinked. count: how many lights there are. sizeOf (optional): Map from each point to how big
 // its dot usually was. strays: false leaves out the dots that got no place of their own in the
 // solve (they are otherwise taken for the point of their light they lie on, or placed from what
-// little the camera moved). begin (optional): `stands` as an earlier weaving of the same walk
-// returned it: dots that one had gathered into a single point stay gathered. A weaving from
+// little the camera moved). same: two points of one light, seen from different sides, whose
+// lines of sight cross this closely (degrees) are one thing (see `gather`); 0 for never.
+// begin (optional): `stands` as an earlier weaving of the same walk
+// returned it: dots that one had gathered into a single point stay gathered, and dots it found
+// not to be fixed things (they stand for null there) stay left out. A weaving from
 // nothing solves, gathers and solves again, four times over, and late in a long walk each solve
 // is most of a second; one that carries on can do with a single solve (`passes: 0`), the
 // gathering having been done the times before.
@@ -216,18 +289,20 @@ function meeting(rays) {
 //   is known), cameras: Map picture -> [x, y, z], seen, parts, joined, wire, angle, stands } or null.
 // The frame is the world's that the turning was given in; the size is set by the lights being,
 // on average, about one unit from the camera.
-export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, strays = true, begin = null, ...options } = {}) {
+export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, same = 0.5, strays = true, begin = null, ...options } = {}) {
   let stands = new Map(); // dot -> the dot that stands for its group
-  const solve = () => {
-    const parts = placeParts(sightings.map((s) => [s[0], stands.get(s[1]) ?? s[1], s[2], s[3], s[4]]), turning, options);
+  const gone = new Set(); // dots that turned out not to be fixed things (see `steady` in place.js): left out from then on
+  const solve = (adrift) => {
+    const parts = placeParts(sightings.flatMap((s) => (gone.has(s[1]) ? [] : [[s[0], stands.get(s[1]) ?? s[1], s[2], s[3], s[4]]])), turning, { ...options, adrift });
     return parts.length ? { parts, ...join(parts, lightOf, sizeOf, { near: joinNear, need }) } : null;
   };
-  // Every dot's lines of sight from the pictures whose camera spot is known: [[spot, direction]].
+  // Every dot's lines of sight from the pictures whose camera spot is known: [[spot, direction, picture]].
   const ofDot = new Map();
   sightings.forEach((s, n) => (ofDot.get(s[1]) || ofDot.set(s[1], []).get(s[1])).push(n));
   if (begin) {
+    for (const [id, to] of begin) if (to === null && ofDot.has(id)) gone.add(id);
     // Only what still holds: both dots are here, and both still blink the one light's code.
-    for (const [id, to] of begin) if (id !== to && ofDot.has(id) && ofDot.has(to) && lightOf.get(id) === lightOf.get(to)) stands.set(id, to);
+    for (const [id, to] of begin) if (to !== null && id !== to && ofDot.has(id) && ofDot.has(to) && lightOf.get(id) === lightOf.get(to) && !gone.has(id) && !gone.has(to)) stands.set(id, to);
     for (const [id, to] of [...stands]) if (stands.has(to)) stands.delete(id);
   }
   const raysOf = (id, cameras) => ofDot.get(id).flatMap((n) => {
@@ -236,14 +311,14 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     if (!cameras.has(k)) return [];
     const v = [R[0] * x + R[1] * y + R[2] * z, R[3] * x + R[4] * y + R[5] * z, R[6] * x + R[7] * y + R[8] * z];
     const len = Math.hypot(...v);
-    return [[cameras.get(k), [v[0] / len, v[1] / len, v[2] / len]]];
+    return [[cameras.get(k), [v[0] / len, v[1] / len, v[2] / len], k]];
   });
   // The dots that got no place of their own, with their lines of sight.
   const unplaced = (frame) => {
     const placed = new Set(frame.points.map((p) => p.id));
     const list = [];
     for (const id of ofDot.keys()) {
-      if (stands.has(id) || placed.has(id)) continue;
+      if (stands.has(id) || placed.has(id) || gone.has(id)) continue;
       const rays = raysOf(id, frame.cameras);
       if (rays.length >= 2) list.push({ id, light: lightOf.get(id), rays });
     }
@@ -263,9 +338,36 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   let groups = null;
   let onward = stands; // `stands` with what the last solve showed gathered in: what a later weaving begins from
   for (let pass = 0; pass <= passes; pass++) {
-    frame = solve();
+    // Which dots are not fixed things shows best where they are still by themselves, in the
+    // short stretches the walk first falls into: so the first solve of a weaving from nothing
+    // finds them, and solves each stretch again without them. A weaving that carries on solves
+    // once only: what shows itself adrift there is left out from the next one on.
+    const fresh = pass === 0 && !begin;
+    frame = solve(fresh ? options.adrift ?? 3 : 0);
     if (!frame) return null;
-    const made = gather(frame.points, near);
+    if (fresh || begin) {
+      const led = new Set(stands.values());
+      const out = new Set();
+      for (const part of frame.parts) for (const id of [...part.adrift, ...(begin ? part.unsteady : [])]) if (!led.has(id)) out.add(id);
+      // (Carrying on, a light is not left with nothing this way: a point that may be adrift
+      // still shows roughly where its light is, which is what the walk needs to see.)
+      const byLight = new Map();
+      for (const p of frame.points) (byLight.get(p.light) || byLight.set(p.light, []).get(p.light)).push(p);
+      for (const list of byLight.values()) if (list.every((p) => out.has(p.id))) out.delete(list.reduce((a, b) => (b.miss < a.miss ? b : a)).id);
+      for (const id of out) gone.add(id);
+      frame.points = frame.points.filter((p) => !gone.has(p.id));
+    }
+    // Each solved point's lines of sight: those of every dot it stands for.
+    const dotsOf = new Map();
+    for (const id of ofDot.keys()) {
+      if (gone.has(id)) continue;
+      const to = stands.get(id) ?? id;
+      (dotsOf.get(to) || dotsOf.set(to, []).get(to)).push(id);
+    }
+    const kept = new Map();
+    const cameras = frame.cameras;
+    const raysOfPoint = (id) => kept.get(id) || kept.set(id, (dotsOf.get(id) || []).flatMap((one) => raysOf(one, cameras))).get(id);
+    const made = gather(frame.points, near, raysOfPoint, { same });
     groups = made.groups;
     let changed = 0;
     const next = new Map(stands);
@@ -323,7 +425,7 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     joined: parts.length - frame.left.length,
     wire,
     angle: parts[0].angle,
-    stands: onward,
+    stands: new Map([...onward, ...[...gone].map((id) => [id, null])]),
   };
 }
 
@@ -340,8 +442,11 @@ export function weavePlain(job) {
   let trouble = null;
   try {
     // (Carrying on from the last working-out of this walk: one solve, and no second go at it
-    // without the few cameras that got no spot. See `begin` above.)
-    made = run(job.begin ? { begin: new Map(job.begin), passes: 0, again: 0 } : undefined);
+    // without the few cameras that got no spot. See `begin` above. Points are not taken for one
+    // thing by their lines of sight crossing either: what is gathered here stays gathered for
+    // the rest of the walk, and half way through a walk the cameras' spots are not yet sure
+    // enough to stake that on. The working-out at the end, from nothing, does it.)
+    made = run(job.begin ? { begin: new Map(job.begin), passes: 0, again: 0, same: 0 } : undefined);
   } catch (err) {
     trouble = said(err);
     try {

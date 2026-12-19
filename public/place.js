@@ -121,7 +121,10 @@ export function place(sightings, turning, options) {
 // that crosses a cut is solved once on each side, so the same point can turn up in two parts.
 // again: how many times a part may be solved over without the cameras that turned out to have no
 // spot (see solvePart); 0 leaves them out of the answer and lets the rest stand as it came.
-export function placeParts(sightings, turning, { rounds = 4, soft = 0.4, least = 3, spread = 6, tie = 8, again = 2 } = {}) {
+// adrift: how many times a part may be solved over without the points that turned out not to be
+// fixed things (see `steady`); 0 for never. Each part says which those were (`adrift`, a list),
+// and which points still in it look no better (`unsteady`).
+export function placeParts(sightings, turning, { rounds = 4, soft = 0.4, least = 3, spread = 6, tie = 8, again = 2, adrift = 3 } = {}) {
   const world = sightings.map((s) => {
     const R = turning[s[0]];
     const v = [R[0] * s[2] + R[1] * s[3] + R[2] * s[4], R[3] * s[2] + R[4] * s[3] + R[5] * s[4], R[6] * s[2] + R[7] * s[3] + R[8] * s[4]];
@@ -158,8 +161,45 @@ export function placeParts(sightings, turning, { rounds = 4, soft = 0.4, least =
   });
   return [...groups.values()]
     .sort((a, b) => b.length - a.length)
-    .map((used) => solvePart(keyed, world, used, { rounds, soft }, (key) => (original.has(key) ? original.get(key) : key), again))
+    .map((used) => steady(keyed, world, used, { rounds, soft }, (key) => (original.has(key) ? original.get(key) : key), again, adrift))
     .filter(Boolean);
+}
+
+// Not every dot is a fixed thing. A bulb is, and so is its image in a window. A glint of the sun
+// on a glossy needle or a bauble beside a bulb is not: it takes the bulb's colour, so it blinks
+// the bulb's code, and it slides over the needle as the camera moves. Followed smoothly from
+// picture to picture, it looks like any other dot, but its lines of sight meet nowhere. On a
+// dull day or by night there are few of these and the solve shrugs them off (they are weighed
+// down as strays). In sunshine they can be two dots in three, and then there is nothing left to
+// shrug them off with: the whole part comes out wrong, and sometimes at no size at all.
+// What still tells them is how well each point's own lines of sight meet, measured against the
+// best of the part: a point that misses by more than three times what the best-fitting three in
+// ten miss by (and by more than a bulb ever does) is left out, and the part is solved again, up
+// to `times` over. Where everything is a fixed thing, nothing is left out and nothing is solved
+// twice; and where everything misses alike, because the phone's turning is itself a little
+// out, the worst are not three times the best, and nothing is left out either.
+const ADRIFT = 0.15; // degrees: a fixed thing may miss by this much whatever the rest does
+function steady(sightings, world, used, how, nameOf, again, times) {
+  let part = solvePart(sightings, world, used, how, nameOf, again);
+  const out = [];
+  let bad = new Set();
+  for (let round = 0; part; round++) {
+    const misses = [...part.points.values()].map((p) => p.miss).sort((a, b) => a - b);
+    const line = Math.max(ADRIFT, 3 * misses[Math.floor(0.3 * misses.length)]);
+    bad = new Set();
+    for (const [name, p] of part.points) if (p.miss > line) bad.add(name);
+    if (!bad.size || round >= times) break;
+    const kept = used.filter((n) => !bad.has(nameOf(sightings[n][1])));
+    const next = solvePart(sightings, world, kept, how, nameOf, again);
+    if (!next) break;
+    used = kept;
+    part = next;
+    out.push(...bad);
+  }
+  // adrift: left out, and the part solved without them. unsteady: they miss as badly, but are
+  // still in the answer (the part was not solved again, or not often enough).
+  if (part) (part.adrift = out), (part.unsteady = [...bad].filter((name) => part.points.has(name)));
+  return part;
 }
 
 // Where the walk is held together by fewer than `tie` points, it is cut. Returns Map picture ->
