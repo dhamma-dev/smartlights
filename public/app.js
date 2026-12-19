@@ -151,9 +151,17 @@ function drawOverlay() {
   for (const p of points) {
     if (state.busy && !state.scanning && !p.seen) continue;
     octx.beginPath();
-    octx.arc(p.x * w, p.y * h, many ? 1.2 : 4, 0, Math.PI * 2);
-    // During a scan: green is mapped, amber is recognised but wants another angle, faint is
-    // not yet recognised.
+    // During a scan the marks differ in shape as well as colour, to be told apart at arm's
+    // length: a solid green spot is mapped, a bold amber ring is recognised but wants another
+    // angle, a small faint ring is not yet recognised.
+    if (p.state === 'done' && !many) {
+      octx.arc(p.x * w, p.y * h, 5, 0, Math.PI * 2);
+      octx.fillStyle = 'rgba(70,235,110,0.95)';
+      octx.fill();
+      continue;
+    }
+    octx.lineWidth = many ? 1 : p.state === 'more' ? 3 : 1.5;
+    octx.arc(p.x * w, p.y * h, many ? 1.2 : p.state === 'more' ? 8 : p.state === 'new' ? 3 : 4, 0, Math.PI * 2);
     octx.strokeStyle = p.state === 'done' ? 'rgba(90,230,120,0.95)' : p.state === 'more' ? 'rgba(255,170,60,0.95)' : p.state === 'new' ? 'rgba(255,255,255,0.45)' : p.seen ? 'rgba(255,255,255,0.85)' : 'rgba(255,170,60,0.9)';
     octx.stroke();
   }
@@ -458,8 +466,9 @@ async function runCapture() {
 }
 
 // The new scan (newscan.js): a walk round the lights while they blink their codes, with the phone's
-// motion readings alongside. The lights turn green on screen as they are placed. It is saved as a
-// map of its own, and never takes the place of another.
+// motion readings alongside. The lights change colour as they are placed, on the tree itself and
+// on screen, and at the end the tree shows which were placed. It is saved as a map of its own, and
+// never takes the place of another.
 // With REPLAY the walk is not made but gone through again from what a phone recorded.
 async function runPaint(motion) {
   abort = new AbortController();
@@ -481,8 +490,11 @@ async function runPaint(motion) {
       state.viewId = null;
       await loadViews();
     }
+    // In the lab the simulator's camera walks round by itself, and says how it is turned.
+    const lab = LAB && !REPLAY ? { turning: () => simCamera().turning(), focal: simCamera().focal() } : null;
+    if (lab) simCamera().walk(true);
     const made = await newScan({
-      video, count: state.count, sendFrame, signal: abort.signal, onStatus: say, motion, replay,
+      video, count: state.count, sendFrame, signal: abort.signal, onStatus: say, motion, replay, lab,
       until: new Promise((done) => (finishWalk = done)),
       onProgress(now) {
         state.preview = now.points;
@@ -491,10 +503,11 @@ async function runPaint(motion) {
         const advice = now.still ? 'still' : now.quiet > 20 && now.placed > 0.6 * state.count ? 'quiet' : 'walk';
         if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1]) {
           shownPlaced = [now.placed, advice];
+          const todo = now.onTree ? 'still red and blue on the tree' : 'not green on screen';
           say(`${now.placed} of ${state.count} lights placed. ` + {
-            still: 'The amber ones have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
-            quiet: 'No new one for a while. If you have been as far round as you can, tap Finish: lights that were never seen are put between their neighbours.',
-            walk: 'Walk slowly round, as far as you can get, stepping sideways rather than turning on the spot; then tap Finish.',
+            still: 'Some lights here have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
+            quiet: `No new one for a while. If the ones ${todo} cannot be reached, tap Finish: they are put between their neighbours.`,
+            walk: `Go after the ones ${todo}, stepping sideways rather than turning on the spot; then tap Finish.`,
           }[advice]);
         }
         drawOverlay();
@@ -513,7 +526,22 @@ async function runPaint(motion) {
     const rest = made.count - made.seen;
     say(`Placed ${made.seen} of ${made.count} lights from a walk of ${Math.round(made.seconds)} seconds` +
       (rest ? `; the other ${rest} are put on the wire between their neighbours` : '') +
-      `. Saved as "${view.name}", a map of its own.` + (others ? ' The map in use can be changed under Map.' : ''));
+      `. Saved as "${view.name}", a map of its own.` + (others ? ' The map in use can be changed under Map.' : '') +
+      (REPLAY ? '' : rest ? ' On the tree for a moment: green lights were placed, red ones were never seen.' : ' On the tree for a moment: every light green.'));
+    if (!REPLAY) {
+      // The outcome on the tree itself, held for a few seconds before the lights go back to playing.
+      const outcome = new Uint8Array(made.count * 3);
+      made.solved.sure.forEach((placed, i) => (outcome[i * 3 + (placed ? 1 : 0)] = placed ? 90 : 160));
+      state.preview = [];
+      drawOverlay();
+      await sendFrame(outcome).catch(() => {});
+      // (Finish or Cancel, tapped again, ends the wait.)
+      await new Promise((done) => {
+        setTimeout(done, 6000);
+        abort.signal.addEventListener('abort', done, { once: true });
+        $('#btn-finish').addEventListener('click', done, { once: true });
+      });
+    }
     if (state.effect === 'none') setEffect('rainbow');
     setTab('draw');
   } catch (err) {
