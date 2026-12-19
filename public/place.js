@@ -185,7 +185,14 @@ function stretches(sightings, ok, tie) {
   return now ? stretch : null;
 }
 
-function solvePart(sightings, world, used, { rounds, soft }, nameOf) {
+// A camera is taken to be lost if it has fewer sightings than this (one line of sight fixes no
+// spot, and two only just), if its sightings typically miss by more than this many degrees, or
+// if it stands more than this many times as far from what it sees as cameras usually do.
+const LOST_FEW = 3;
+const LOST_MISS = 3;
+const LOST_FAR = 10;
+
+function solvePart(sightings, world, used, { rounds, soft }, nameOf, again = 2) {
   if (used.length < 6) return null;
   const pictures = [...new Set(used.map((n) => sightings[n][0]))].sort((a, b) => a - b);
   const pointIds = [...new Set(used.map((n) => sightings[n][1]))];
@@ -327,8 +334,23 @@ function solvePart(sightings, world, used, { rounds, soft }, nameOf) {
   }
   const middle = (list) => (list.length ? list.sort((a, b) => a - b)[list.length >> 1] : 0);
   const deg = 180 / Math.PI;
+  // A camera whose sightings fit nothing gets no say (they are weighed down as strays), and then
+  // nothing holds it: it comes out anywhere, often thousands of units off. Such a camera has no
+  // spot. It is left out, so that nothing is afterwards measured from it, and the rest is solved
+  // again without it, since it has a part in how big everything comes out.
+  const far = (m) => Math.hypot(X[pt[m]][0] - C[cam[m] + 1][0], X[pt[m]][1] - C[cam[m] + 1][1], X[pt[m]][2] - C[cam[m] + 1][2]);
+  const usual = middle(Array.from({ length: M }, (_, m) => far(m)));
+  const lost = new Set();
+  ofCam.forEach((mine, k) => {
+    if (mine.length < LOST_FEW || middle(mine.map((m) => ang[m])) * deg > LOST_MISS || middle(mine.map(far)) > LOST_FAR * usual) lost.add(k + 1);
+  });
+  if (lost.size && again > 0) {
+    const without = used.filter((n) => !lost.has(camIndex.get(sightings[n][0]) + 1));
+    const better = without.length < used.length ? solvePart(sightings, world, without, { rounds, soft }, nameOf, again - 1) : null;
+    if (better) return better;
+  }
   return {
-    cameras: new Map(pictures.map((p, i) => [p, C[i]])),
+    cameras: new Map(pictures.flatMap((p, i) => (lost.has(i) ? [] : [[p, C[i]]]))),
     points: new Map(pointIds.map((id, p) => [nameOf(id), {
       at: X[p],
       seen: ofPoint[p].length,

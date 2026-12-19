@@ -17,7 +17,7 @@ import { weavePlain, asLayout } from './weave.js';
 import { flatten } from './angle.js';
 
 const HOLD = 130; // milliseconds each step of the pattern is shown
-const LONGEST = 150000; // the walk is stopped after this long
+const LONGEST = 240000; // the walk is stopped after this long
 // How bright the lights are driven. Red is driven harder because cameras see it more weakly than
 // blue. (On the first real walk, 18 Dec, this level showed a third more lights than a dimmer one.)
 const LEVEL = { red: 0.5, blue: 0.25 };
@@ -28,11 +28,13 @@ const CAMERA_LAG = 30; // milliseconds the pictures run behind the motion readin
 const SOLVE_EVERY = 2000; // milliseconds between workings-out of the map during the walk
 const READ_EVERY = 500; // and between readings of the codes of the dots being followed
 const STUCK = 150; // pictures (five seconds) a light may be followed, read and still not placed before the walker is told
-// Once a light is placed it is given this much green as well, on the tree itself: its red turns
-// gold and its blue sea-green, which the eye cannot miss. The camera tells red from blue by red
-// minus blue alone (see the finder), so the codes are read as before. Should it ever get in the
-// way, ?plain in the page's address leaves the lights as they were.
-const PAINT = new URLSearchParams(globalThis.location?.search).has('plain') ? 0 : 0.3;
+// Once a light is placed, its blue is shown as green on the tree itself (a little blue is kept in
+// it, which is what the camera reads): placed lights blink red and green, and whatever still
+// blinks blue is yet to be done. The red is left alone: on the real bulbs, green mixed into the red
+// cost the camera a good part of its red reading (the gold glow films nearly white), while the
+// blue lost next to nothing. Should it ever get in the way, ?plain in the page's address leaves
+// the lights as they were.
+const PAINT = new URLSearchParams(globalThis.location?.search).has('plain') ? null : { blue: 0.14, green: 0.42 };
 // The paint comes off if the painted lights show their own colour this much less of the time than
 // the plain ones do. (Unpainted, on the walks recorded so far, they show it more of the time: they
 // are the lights seen best.)
@@ -245,9 +247,10 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   let most = 0; // the most lights placed so far, and when that was reached
   let mostAt = performance.now();
   const solves = []; // [seconds into the walk, lights placed, milliseconds it took], for the notes
+  const troubles = []; // [seconds into the walk, what went wrong in a working-out], for the notes
   const began = performance.now();
   const painted = new Map(); // light -> when it was first shown on the tree as placed (seconds in); once shown, it stays so
-  let painting = PAINT > 0; // false if the green is found to spoil the camera's reading of the lights
+  let painting = !!PAINT; // false if the green is found to spoil the camera's reading of the lights
   let paintStopped = null;
   // Sightings of painted lights and of plain ones, each as [the light's own colour, the other, none].
   const inPaint = [0, 0, 0];
@@ -259,8 +262,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const work = async (every, all = true) => {
     const read = follower.read(all);
     const job = follower.sightings(every);
-    const made = job.sightings.length ? await solver.solve({ sightings: job.sightings, turning: job.turning, lightOf: [...job.lightOf], sizeOf: [...job.sizeOf], count }) : null;
-    return { made, read };
+    const answer = job.sightings.length ? await solver.solve({ sightings: job.sightings, turning: job.turning, lightOf: [...job.lightOf], sizeOf: [...job.sizeOf], count }) : null;
+    if (answer?.trouble && troubles.length < 40) troubles.push([Math.round((performance.now() - began) / 100) / 10, answer.trouble]);
+    return { made: answer?.lights ? answer : null, read };
   };
   // One picture's dots in; what to draw over it out. Once some lights are placed, the camera's own
   // spot can be told from the placed ones in view, and then every placed light is drawn where it
@@ -303,7 +307,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
           }
           if (painting) for (const i of placed) if (!painted.has(i)) painted.set(i, seconds);
         })
-        .catch(() => {})
+        .catch((err) => {
+          if (troubles.length < 40) troubles.push([Math.round((now - began) / 100) / 10, String(err?.stack ?? err).slice(0, 400)]);
+        })
         .finally(() => {
           solving = false;
           solvedAt = performance.now();
@@ -352,13 +358,17 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   };
   let still = false;
   const show = (points, seconds) => onProgress({ points, placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, onTree: painting && !replay });
-  const SAY = 'Walk slowly round the lights, as far round as you can get, keeping them in the picture. On the tree, a light turns from red and blue to gold and green once it is placed: that takes seeing it from two spots, so keep stepping sideways rather than turning on the spot.';
-  // A step of the pattern as it is sent: the placed lights with their green.
-  const green = Math.round(255 * PAINT);
+  const SAY = 'Walk slowly round the lights, as far round as you can get, keeping them in the picture. On the tree, a light blinks red and green once it is placed, and red and blue until then: placing takes seeing it from two spots, so keep stepping sideways rather than turning on the spot.';
+  // A step of the pattern as it is sent: the placed lights with their blue shown as green.
+  const [paintGreen, paintBlue] = PAINT ? [Math.round(255 * PAINT.green), Math.round(255 * PAINT.blue)] : [0, 0];
   const dressed = (step) => {
     if (!painting || !painted.size) return step;
     const frame = step.slice();
-    for (const i of painted.keys()) frame[i * 3 + 1] = green;
+    for (const i of painted.keys()) {
+      if (!frame[i * 3 + 2]) continue; // showing red
+      frame[i * 3 + 1] = paintGreen;
+      frame[i * 3 + 2] = paintBlue;
+    }
     return frame;
   };
 
@@ -461,18 +471,36 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     await player;
     Object.assign(notes, { seconds: Math.round(seconds * 10) / 10, sent, frames, ...sensors.stop() });
   }
+  Object.assign(notes, { solves, troubles, painted: [...painted], readings, paintStopped });
   if (stopped) {
     solver.close();
-    throw stopped; // cancelled or broken off: nothing is kept
+    // Cancelled or broken off: no map is kept. What the phone saw is still handed over if the walk
+    // had got anywhere, since a scan given up on is the one most worth looking into.
+    if (!replay && seconds > 10) send({ ...notes, stopped: stopped.message }).catch(() => {});
+    throw stopped;
   }
 
   onStatus('Working out the map…');
   for (let waited = 0; solving && waited < 100; waited++) await sleep(50);
-  const { made, read } = await work(Math.max(2, Math.ceil(follower.pictures / 1500))).catch(() => ({ made: null, read: null }));
+  let { made, read } = await work(Math.max(2, Math.ceil(follower.pictures / 1500))).catch((err) => {
+    troubles.push([Math.round(seconds * 10) / 10, String(err?.stack ?? err).slice(0, 400)]);
+    return { made: null, read: null };
+  });
   solver.close();
-  Object.assign(notes, { read, solves, painted: [...painted], readings, paintStopped, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
+  // Should this last working-out fail, the walk is not thrown away: the map as it stood at the
+  // last working-out during the walk is kept.
+  const fellBack = !made && !!map;
+  if (fellBack) made = map;
+  if (!read) {
+    try {
+      read = follower.read();
+    } catch {
+      read = null;
+    }
+  }
+  Object.assign(notes, { read, fellBack, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
   if (!replay) send(notes).catch(() => {}); // for looking into afterwards; the scan does not wait on it
-  else console.debug('new scan', JSON.stringify({ solves, inPaint, plain, paintStopped }));
+  else console.debug('new scan', JSON.stringify({ solves, troubles, fellBack, inPaint, plain, paintStopped }));
   if (!read || !(read.fit > 0.3)) {
     throw new Error('The lights could not be seen blinking their pattern. Check they are on and in the picture, and that the room is not too bright, then scan again.');
   }

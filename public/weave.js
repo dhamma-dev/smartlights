@@ -205,12 +205,14 @@ function meeting(rays) {
 
 // sightings, turning: as place() takes them. lightOf: Map from each point to the light whose code
 // it blinked. count: how many lights there are. sizeOf (optional): Map from each point to how big
-// its dot usually was.
+// its dot usually was. strays: false leaves out the dots that got no place of their own in the
+// solve (they are otherwise taken for the point of their light they lie on, or placed from what
+// little the camera moved).
 // Returns { lights: [{ at, seen, how }] (how: 'seen' or 'guessed'; at is null if nothing at all
 //   is known), cameras: Map picture -> [x, y, z], seen, parts, joined, wire, angle } or null.
 // The frame is the world's that the turning was given in; the size is set by the lights being,
 // on average, about one unit from the camera.
-export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, ...options } = {}) {
+export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, strays = true, ...options } = {}) {
   let stands = new Map(); // dot -> the dot that stands for its group
   const solve = () => {
     const parts = placeParts(sightings.map((s) => [s[0], stands.get(s[1]) ?? s[1], s[2], s[3], s[4]]), turning, options);
@@ -242,7 +244,7 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   const lyingOn = ({ light, rays }, points) => {
     let best = null;
     for (const g of points) {
-      if (g.light !== light) continue;
+      if (g.light !== light || !g.at) continue; // (a point that could not be placed has no `at`)
       const miss = middle(rays.map((ray) => off(ray, g.at)));
       if (miss < on && !(best?.miss <= miss)) best = { g, miss };
     }
@@ -260,7 +262,7 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     const next = new Map(stands);
     for (const [id, to] of stands) if (made.lead.has(to) && made.lead.get(to) !== to) next.set(id, made.lead.get(to)), changed++;
     for (const [id, to] of made.lead) if (id !== to && !next.has(id)) next.set(id, to), changed++;
-    for (const loose of unplaced(frame)) {
+    for (const loose of strays ? unplaced(frame) : []) {
       const g = lyingOn(loose, groups);
       if (g) next.set(loose.id, g.id), changed++;
     }
@@ -271,7 +273,7 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   // to tell how far off the dot is at all. Such a point counts for less than one seen properly.
   const wide = options.spread ?? 6;
   const extra = [];
-  for (const loose of unplaced(frame).sort((a, b) => b.rays.length - a.rays.length)) {
+  for (const loose of strays ? unplaced(frame).sort((a, b) => b.rays.length - a.rays.length) : []) {
     const mine = lyingOn(loose, extra);
     if (mine) mine.rays.push(...loose.rays), mine.dots.add(loose.id), (mine.size = Math.max(mine.size, sizeOf?.get(loose.id) ?? 1));
     else if (loose.rays.length >= 3 && widest(loose.rays) >= low) extra.push({ id: loose.id, light: loose.light, rays: [...loose.rays], dots: new Set([loose.id]), size: sizeOf?.get(loose.id) ?? 1, at: meeting(loose.rays) });
@@ -316,9 +318,26 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
 
 // The same, to and from plain lists, as a worker needs: job is { sightings, turning, lightOf:
 // [[dot, light]], sizeOf: [[dot, size]], count }; the cameras come back as [[picture, [x, y, z]]].
+// This never throws: a walk in progress must not be lost to a fault in here. Should the weaving
+// fail, it is done again without the dots that got no place of their own (the newest and least
+// tried part), and what went wrong comes back as `trouble`; if that fails too, { trouble } alone.
 export function weavePlain(job) {
-  const made = weave(job.sightings, job.turning, new Map(job.lightOf), { count: job.count, sizeOf: job.sizeOf && new Map(job.sizeOf) });
-  return made && { lights: made.lights, cameras: [...made.cameras], seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle };
+  const run = (more) => weave(job.sightings, job.turning, new Map(job.lightOf), { count: job.count, sizeOf: job.sizeOf && new Map(job.sizeOf), ...more });
+  const said = (err) => String(err?.stack ?? err).slice(0, 400);
+  let made = null;
+  let trouble = null;
+  try {
+    made = run();
+  } catch (err) {
+    trouble = said(err);
+    try {
+      made = run({ strays: false });
+    } catch (again) {
+      return { trouble: `${trouble} | and without strays: ${said(again)}` };
+    }
+  }
+  if (!made) return trouble ? { trouble } : null;
+  return { lights: made.lights, cameras: [...made.cameras], seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle, ...(trouble ? { trouble } : {}) };
 }
 
 // The map as the rest of the app keeps one: x to the right, y up and z towards where the walk
