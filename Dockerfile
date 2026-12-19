@@ -14,12 +14,14 @@ RUN apk add --no-cache openssl su-exec && mkdir /data && chown node:node /data
 WORKDIR /app
 # Everything the server saves (scans, the certificate, what was last playing) goes in /data.
 ENV NODE_ENV=production DATA_DIR=/data
-# Which commit this was built from: the server reports it at /api/health.
+# Which commit this was built from: the server reports it at /api/health. It is written into
+# the image as a file, not left as a setting: a container made afresh from a newer image can
+# keep the old container's settings, and would then go on naming the old build.
 ARG BUILD=unknown
-ENV BUILD=$BUILD
 COPY --from=packages /app/node_modules ./node_modules
 COPY package.json server.js player.js wled.js ./
 COPY public ./public
+RUN printf '%s' "$BUILD" > build.txt
 # Starts as root only long enough to make sure /data can be written to, then runs the server as
 # an ordinary user (see the script).
 COPY docker-entrypoint.sh /usr/local/bin/

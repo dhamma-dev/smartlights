@@ -7,6 +7,10 @@
 //   - parts of the walk that share no dot are laid on one another by the lights they share;
 //   - dots that claim one light and sit at one spot become a single point, and it is all solved
 //     again, now as one piece;
+//   - a dot that could not be placed by itself, because the camera hardly moved while it was
+//     followed (someone standing in one spot and turning the phone), is taken for the point of
+//     its light that it was seen to lie on; failing that it is placed from what little the
+//     camera did move, and counts for less;
 //   - for each light, one of its points is chosen: the wire between neighbours is only so long,
 //     which rules out images and glints wherever a neighbour is known;
 //   - lights never seen are put on the wire between the ones that were.
@@ -119,7 +123,7 @@ function gather(points, near) {
   for (const p of points) {
     const to = find(p.id);
     lead.set(p.id, to);
-    const g = groups.get(to) || groups.set(to, { light: p.light, at: [0, 0, 0], seen: 0, weight: 0, dots: new Set() }).get(to);
+    const g = groups.get(to) || groups.set(to, { id: to, light: p.light, at: [0, 0, 0], seen: 0, weight: 0, dots: new Set() }).get(to);
     for (let c = 0; c < 3; c++) g.at[c] += p.at[c] * p.seen;
     g.seen += p.seen;
     g.weight += p.weight;
@@ -168,6 +172,37 @@ function choose(points, count, { reach = 1.4, give = 0.15 }) {
   return { chosen, wire };
 }
 
+// The angle, in degrees, between a line of sight (from, along) and the line from the same spot to a point.
+const off = ([from, along], at) => {
+  const v = sub(at, from);
+  const far = Math.hypot(...v);
+  return far > 0 ? (Math.acos(Math.max(-1, Math.min(1, dot(v, along) / far))) * 180) / Math.PI : 0;
+};
+// The widest angle between any two of some lines of sight, in degrees (checked against the
+// first, the last and the middle one, which is enough for a camera that moves steadily).
+function widest(rays) {
+  let least = 1;
+  for (const a of [rays[0], rays[rays.length - 1], rays[rays.length >> 1]]) for (const b of rays) least = Math.min(least, dot(a[1], b[1]));
+  return (Math.acos(Math.max(-1, least)) * 180) / Math.PI;
+}
+// The point nearest to some lines of sight, or null.
+function meeting(rays) {
+  const A = [0, 0, 0, 0, 0, 0]; // xx, xy, xz, yy, yz, zz
+  const b = [0, 0, 0];
+  for (const [c, [x, y, z]] of rays) {
+    const M = [1 - x * x, -x * y, -x * z, 1 - y * y, -y * z, 1 - z * z];
+    for (let k = 0; k < 6; k++) A[k] += M[k];
+    b[0] += M[0] * c[0] + M[1] * c[1] + M[2] * c[2];
+    b[1] += M[1] * c[0] + M[3] * c[1] + M[4] * c[2];
+    b[2] += M[2] * c[0] + M[4] * c[1] + M[5] * c[2];
+  }
+  const [p, q, r, u, v, w] = A;
+  const det = p * (u * w - v * v) - q * (q * w - v * r) + r * (q * v - u * r);
+  if (!(Math.abs(det) > 1e-12)) return null;
+  const inv = [(u * w - v * v) / det, (r * v - q * w) / det, (q * v - r * u) / det, (p * w - r * r) / det, (q * r - p * v) / det, (p * u - q * q) / det];
+  return [inv[0] * b[0] + inv[1] * b[1] + inv[2] * b[2], inv[1] * b[0] + inv[3] * b[1] + inv[4] * b[2], inv[2] * b[0] + inv[4] * b[1] + inv[5] * b[2]];
+}
+
 // sightings, turning: as place() takes them. lightOf: Map from each point to the light whose code
 // it blinked. count: how many lights there are. sizeOf (optional): Map from each point to how big
 // its dot usually was.
@@ -175,11 +210,43 @@ function choose(points, count, { reach = 1.4, give = 0.15 }) {
 //   is known), cameras: Map picture -> [x, y, z], seen, parts, joined, wire, angle } or null.
 // The frame is the world's that the turning was given in; the size is set by the lights being,
 // on average, about one unit from the camera.
-export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, ...options } = {}) {
+export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, ...options } = {}) {
   let stands = new Map(); // dot -> the dot that stands for its group
   const solve = () => {
     const parts = placeParts(sightings.map((s) => [s[0], stands.get(s[1]) ?? s[1], s[2], s[3], s[4]]), turning, options);
     return parts.length ? { parts, ...join(parts, lightOf, sizeOf, { near: joinNear, need }) } : null;
+  };
+  // Every dot's lines of sight from the pictures whose camera spot is known: [[spot, direction]].
+  const ofDot = new Map();
+  sightings.forEach((s, n) => (ofDot.get(s[1]) || ofDot.set(s[1], []).get(s[1])).push(n));
+  const raysOf = (id, cameras) => ofDot.get(id).flatMap((n) => {
+    const [k, , x, y, z] = sightings[n];
+    const R = turning[k];
+    if (!cameras.has(k)) return [];
+    const v = [R[0] * x + R[1] * y + R[2] * z, R[3] * x + R[4] * y + R[5] * z, R[6] * x + R[7] * y + R[8] * z];
+    const len = Math.hypot(...v);
+    return [[cameras.get(k), [v[0] / len, v[1] / len, v[2] / len]]];
+  });
+  // The dots that got no place of their own, with their lines of sight.
+  const unplaced = (frame) => {
+    const placed = new Set(frame.points.map((p) => p.id));
+    const list = [];
+    for (const id of ofDot.keys()) {
+      if (stands.has(id) || placed.has(id)) continue;
+      const rays = raysOf(id, frame.cameras);
+      if (rays.length >= 2) list.push({ id, light: lightOf.get(id), rays });
+    }
+    return list;
+  };
+  // The point of its light that a dot was seen to lie on (to within `on` degrees), if any.
+  const lyingOn = ({ light, rays }, points) => {
+    let best = null;
+    for (const g of points) {
+      if (g.light !== light) continue;
+      const miss = middle(rays.map((ray) => off(ray, g.at)));
+      if (miss < on && !(best?.miss <= miss)) best = { g, miss };
+    }
+    return best?.g ?? null;
   };
   let frame = null;
   let groups = null;
@@ -193,8 +260,31 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     const next = new Map(stands);
     for (const [id, to] of stands) if (made.lead.has(to) && made.lead.get(to) !== to) next.set(id, made.lead.get(to)), changed++;
     for (const [id, to] of made.lead) if (id !== to && !next.has(id)) next.set(id, to), changed++;
+    for (const loose of unplaced(frame)) {
+      const g = lyingOn(loose, groups);
+      if (g) next.set(loose.id, g.id), changed++;
+    }
     stands = next;
     if (!changed) break;
+  }
+  // What is still without a place: placed from the little the camera moved, if it moved enough
+  // to tell how far off the dot is at all. Such a point counts for less than one seen properly.
+  const wide = options.spread ?? 6;
+  const extra = [];
+  for (const loose of unplaced(frame).sort((a, b) => b.rays.length - a.rays.length)) {
+    const mine = lyingOn(loose, extra);
+    if (mine) mine.rays.push(...loose.rays), mine.dots.add(loose.id), (mine.size = Math.max(mine.size, sizeOf?.get(loose.id) ?? 1));
+    else if (loose.rays.length >= 3 && widest(loose.rays) >= low) extra.push({ id: loose.id, light: loose.light, rays: [...loose.rays], dots: new Set([loose.id]), size: sizeOf?.get(loose.id) ?? 1, at: meeting(loose.rays) });
+    else continue;
+    const g = mine || extra[extra.length - 1];
+    g.at = meeting(g.rays);
+    if (!g.at || !(middle(g.rays.map((ray) => off(ray, g.at))) < on)) g.at = null;
+  }
+  for (const g of extra) {
+    if (!g.at || g.rays.some((ray) => dot(sub(g.at, ray[0]), ray[1]) <= 0)) continue;
+    const angle = widest(g.rays);
+    if (angle < low) continue;
+    groups.push({ id: g.id, light: g.light, at: g.at, seen: g.rays.length, weight: g.rays.length * g.size * Math.min(1, angle / wide) ** 2, dots: g.dots });
   }
   const { parts } = frame;
   const { chosen, wire } = choose(groups, count, {});

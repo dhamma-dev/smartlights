@@ -434,7 +434,16 @@ async function runPaint(motion) {
       onProgress(now) {
         state.preview = now.points;
         $('#progress').value = now.placed / state.count;
-        if (now.placed !== shownPlaced) say(`${(shownPlaced = now.placed)} of ${state.count} lights placed. Walk slowly round, as far as you can get; go back over any that are not green, then tap Finish.`);
+        // What to do next, said afresh whenever it changes.
+        const advice = now.still ? 'still' : now.quiet > 20 && now.placed > 0.6 * state.count ? 'quiet' : 'walk';
+        if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1]) {
+          shownPlaced = [now.placed, advice];
+          say(`${now.placed} of ${state.count} lights placed. ` + {
+            still: 'The amber ones have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
+            quiet: 'No new one for a while. If you have been as far round as you can, tap Finish: lights that were never seen are put between their neighbours.',
+            walk: 'Walk slowly round, as far as you can get, stepping sideways rather than turning on the spot; then tap Finish.',
+          }[advice]);
+        }
         drawOverlay();
       },
     });
@@ -458,7 +467,7 @@ async function runPaint(motion) {
     say(leftMidRun ? 'The phone went to sleep or the page was left, so the scan was stopped. Start it again.' : err.message);
     sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
   } finally {
-    shownPlaced = -1;
+    shownPlaced = [-1, ''];
     state.busy = false;
     simCamera()?.only?.(false);
     simCamera()?.walk?.(false);
@@ -469,7 +478,7 @@ async function runPaint(motion) {
     if (!REPLAY) await restartCamera();
   }
 }
-let shownPlaced = -1;
+let shownPlaced = [-1, '']; // the count and the advice last said during a new scan
 
 // ---- viewpoints ----
 

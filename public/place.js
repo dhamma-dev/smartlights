@@ -198,73 +198,83 @@ function solvePart(sightings, world, used, { rounds, soft }, nameOf) {
   const pt = used.map((n) => ptIndex.get(sightings[n][1]));
   const d = used.map((n) => world[n]);
   const M = used.length;
-  // Which sightings each point has.
+  // Which sightings each point has, and each camera.
   const ofPoint = Array.from({ length: P }, () => []);
-  for (let m = 0; m < M; m++) ofPoint[pt[m]].push(m);
+  const ofCam = Array.from({ length: K }, () => []);
+  for (let m = 0; m < M; m++) {
+    ofPoint[pt[m]].push(m);
+    if (cam[m] >= 0) ofCam[cam[m]].push(m);
+  }
+  // The equations tie cameras to points and nothing else, so either kind can be taken out first
+  // (each is then a 3 by 3 block of its own), leaving a set of equations in the other kind
+  // alone. Whichever leaves less work is taken out: the points, on a short stretch with many
+  // dots; the cameras, once a long walk's dots have been gathered into a hundred lights.
+  const work = (lists, kept) => lists.reduce((s, l) => s + 27 * l.length * l.length, 0) + (3 * kept) ** 3 / 3;
+  const outCameras = work(ofCam, P) < work(ofPoint, K);
+  const [out, keep, ofOut, nOut, nKeep] = outCameras ? [cam, pt, ofCam, K, P] : [pt, cam, ofPoint, P, K];
+  const signOut = outCameras ? -1 : 1; // the "average distance is one" condition is +d for a point, -d for a camera
 
   const softRad = (soft * Math.PI) / 180;
   let w = new Float64Array(M).fill(1);
   let C = null;
   let X = null;
   let ang = null;
-  const n3 = 3 * K;
+  const n3 = 3 * nKeep;
   for (let round = 0; round < rounds; round++) {
     // Each sighting adds w (I - d d') to its camera's block, its point's block, and (negated)
-    // between them. The points are taken out first (each is a 3 by 3 block of its own), which
-    // leaves a much smaller set of equations in the cameras alone.
+    // between them.
     const S = new Float64Array(n3 * n3);
     const rhs = new Float64Array(n3);
-    const gPoint = new Float64Array(3 * P); // the "average distance is one" condition, per unknown
-    const gCam = new Float64Array(n3);
+    const gOut = new Float64Array(3 * nOut); // the "average distance is one" condition, per unknown
+    const gKeep = new Float64Array(n3);
     const blocks = new Array(M);
+    let trace = 0;
     for (let m = 0; m < M; m++) {
       const [x, y, z] = d[m];
       const a = w[m];
       blocks[m] = [a * (1 - x * x), -a * x * y, -a * x * z, a * (1 - y * y), -a * y * z, a * (1 - z * z)];
+      trace += blocks[m][0] + blocks[m][3] + blocks[m][5];
       for (let c = 0; c < 3; c++) {
-        gPoint[3 * pt[m] + c] += d[m][c] / M;
-        if (cam[m] >= 0) gCam[3 * cam[m] + c] -= d[m][c] / M;
+        if (out[m] >= 0) gOut[3 * out[m] + c] += (signOut * d[m][c]) / M;
+        if (keep[m] >= 0) gKeep[3 * keep[m] + c] -= (signOut * d[m][c]) / M;
       }
     }
-    let trace = 0;
-    for (let m = 0; m < M; m++) trace += blocks[m][0] + blocks[m][3] + blocks[m][5];
     const ridge = (1e-10 * trace) / M;
-    const addBlock = (k1, k2, b, sign) => {
-      const r = 3 * k1;
-      const c = 3 * k2;
-      S[r * n3 + c] += sign * b[0]; S[r * n3 + c + 1] += sign * b[1]; S[r * n3 + c + 2] += sign * b[2];
-      S[(r + 1) * n3 + c] += sign * b[1]; S[(r + 1) * n3 + c + 1] += sign * b[3]; S[(r + 1) * n3 + c + 2] += sign * b[4];
-      S[(r + 2) * n3 + c] += sign * b[2]; S[(r + 2) * n3 + c + 1] += sign * b[4]; S[(r + 2) * n3 + c + 2] += sign * b[5];
-    };
-    for (let m = 0; m < M; m++) if (cam[m] >= 0) addBlock(cam[m], cam[m], blocks[m], 1);
+    for (let m = 0; m < M; m++) {
+      if (keep[m] < 0) continue;
+      const b = blocks[m];
+      const r = 3 * keep[m];
+      S[r * n3 + r] += b[0]; S[r * n3 + r + 1] += b[1]; S[r * n3 + r + 2] += b[2];
+      S[(r + 1) * n3 + r] += b[1]; S[(r + 1) * n3 + r + 1] += b[3]; S[(r + 1) * n3 + r + 2] += b[4];
+      S[(r + 2) * n3 + r] += b[2]; S[(r + 2) * n3 + r + 1] += b[4]; S[(r + 2) * n3 + r + 2] += b[5];
+    }
     for (let k = 0; k < n3; k++) S[k * n3 + k] += ridge;
-    const inverses = new Array(P);
-    for (let p = 0; p < P; p++) {
+    const inverses = new Array(nOut);
+    for (let e = 0; e < nOut; e++) {
       const sum = [ridge, 0, 0, ridge, 0, ridge];
-      for (const m of ofPoint[p]) for (let c = 0; c < 6; c++) sum[c] += blocks[m][c];
+      for (const m of ofOut[e]) for (let c = 0; c < 6; c++) sum[c] += blocks[m][c];
       const inv = inverse3(sum);
       if (!inv) return null;
-      inverses[p] = inv;
-      // Taking the point out: for every pair of its sightings, subtract B D^-1 B' (B = -block).
-      const g = [gPoint[3 * p], gPoint[3 * p + 1], gPoint[3 * p + 2]];
-      const ig = times3(inv, g);
-      for (const m1 of ofPoint[p]) {
-        if (cam[m1] < 0) continue;
+      inverses[e] = inv;
+      // Taking it out: for every pair of its sightings, subtract B D^-1 B' (B = -block).
+      const ig = times3(inv, [gOut[3 * e], gOut[3 * e + 1], gOut[3 * e + 2]]);
+      for (const m1 of ofOut[e]) {
+        if (keep[m1] < 0) continue;
         const b1 = blocks[m1];
-        // rhs: g_cam - B D^-1 g_point, with B = -block
+        // rhs: g_kept - B D^-1 g_out, with B = -block
         const add = times3(b1, ig);
-        rhs[3 * cam[m1]] += add[0]; rhs[3 * cam[m1] + 1] += add[1]; rhs[3 * cam[m1] + 2] += add[2];
+        rhs[3 * keep[m1]] += add[0]; rhs[3 * keep[m1] + 1] += add[1]; rhs[3 * keep[m1] + 2] += add[2];
         // b1 * inv, a full 3 by 3
         const t = [
           b1[0] * inv[0] + b1[1] * inv[1] + b1[2] * inv[2], b1[0] * inv[1] + b1[1] * inv[3] + b1[2] * inv[4], b1[0] * inv[2] + b1[1] * inv[4] + b1[2] * inv[5],
           b1[1] * inv[0] + b1[3] * inv[1] + b1[4] * inv[2], b1[1] * inv[1] + b1[3] * inv[3] + b1[4] * inv[4], b1[1] * inv[2] + b1[3] * inv[4] + b1[4] * inv[5],
           b1[2] * inv[0] + b1[4] * inv[1] + b1[5] * inv[2], b1[2] * inv[1] + b1[4] * inv[3] + b1[5] * inv[4], b1[2] * inv[2] + b1[4] * inv[4] + b1[5] * inv[5],
         ];
-        for (const m2 of ofPoint[p]) {
-          if (cam[m2] < 0) continue;
+        for (const m2 of ofOut[e]) {
+          if (keep[m2] < 0) continue;
           const b2 = blocks[m2];
-          const r = 3 * cam[m1];
-          const c = 3 * cam[m2];
+          const r = 3 * keep[m1];
+          const c = 3 * keep[m2];
           for (let i = 0; i < 3; i++) {
             const t0 = t[3 * i]; const t1 = t[3 * i + 1]; const t2 = t[3 * i + 2];
             S[(r + i) * n3 + c] -= t0 * b2[0] + t1 * b2[1] + t2 * b2[2];
@@ -274,26 +284,27 @@ function solvePart(sightings, world, used, { rounds, soft }, nameOf) {
         }
       }
     }
-    for (let k = 0; k < n3; k++) rhs[k] += gCam[k];
-    const yc = solveSymmetric(S, rhs, n3);
-    if (!yc) return null;
-    // The points, from the cameras: y_p = D^-1 (g_p + sum of block * y_camera).
-    const yp = new Float64Array(3 * P);
-    for (let p = 0; p < P; p++) {
-      const sum = [gPoint[3 * p], gPoint[3 * p + 1], gPoint[3 * p + 2]];
-      for (const m of ofPoint[p]) {
-        if (cam[m] < 0) continue;
-        const add = times3(blocks[m], [yc[3 * cam[m]], yc[3 * cam[m] + 1], yc[3 * cam[m] + 2]]);
+    for (let k = 0; k < n3; k++) rhs[k] += gKeep[k];
+    const yKeep = solveSymmetric(S, rhs, n3);
+    if (!yKeep) return null;
+    // Those taken out, from those kept: y = D^-1 (g + sum of block * y_kept).
+    const yOut = new Float64Array(3 * nOut);
+    for (let e = 0; e < nOut; e++) {
+      const sum = [gOut[3 * e], gOut[3 * e + 1], gOut[3 * e + 2]];
+      for (const m of ofOut[e]) {
+        if (keep[m] < 0) continue;
+        const add = times3(blocks[m], [yKeep[3 * keep[m]], yKeep[3 * keep[m] + 1], yKeep[3 * keep[m] + 2]]);
         sum[0] += add[0]; sum[1] += add[1]; sum[2] += add[2];
       }
-      const v = times3(inverses[p], sum);
-      yp[3 * p] = v[0]; yp[3 * p + 1] = v[1]; yp[3 * p + 2] = v[2];
+      const v = times3(inverses[e], sum);
+      yOut[3 * e] = v[0]; yOut[3 * e + 1] = v[1]; yOut[3 * e + 2] = v[2];
     }
     // Scale so the condition holds: the average distance along the line of sight is one.
     let g = 0;
-    for (let k = 0; k < n3; k++) g += gCam[k] * yc[k];
-    for (let k = 0; k < 3 * P; k++) g += gPoint[k] * yp[k];
+    for (let k = 0; k < n3; k++) g += gKeep[k] * yKeep[k];
+    for (let k = 0; k < 3 * nOut; k++) g += gOut[k] * yOut[k];
     if (!(Math.abs(g) > 1e-300)) return null;
+    const [yc, yp] = outCameras ? [yOut, yKeep] : [yKeep, yOut];
     C = Array.from({ length: K + 1 }, (_, i) => (i ? [yc[3 * i - 3] / g, yc[3 * i - 2] / g, yc[3 * i - 1] / g] : [0, 0, 0]));
     X = Array.from({ length: P }, (_, p) => [yp[3 * p] / g, yp[3 * p + 1] / g, yp[3 * p + 2] / g]);
     // How well each sighting fits, as an angle; the next round weighs by that, so strays count
