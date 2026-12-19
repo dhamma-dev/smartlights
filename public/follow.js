@@ -20,11 +20,25 @@
 
 import { makePattern } from './pattern.js';
 
+// (Whatever is counted in pictures here is counted in thirtieths of a second: with the camera at
+// 60 pictures a second there are two pictures to each, and the counts are doubled. See `per`.)
 const GATE = 9; // pixels: how far from where it should be a dot may turn up
 const LOST = 14; // pictures a dot may go unseen before it is given up
 const START = 5; // pixels of white a dot needs to be taken up
 const LEAST = 3; // and to be followed
-const READ_AFTER = 1000; // milliseconds a dot must have been followed before its code is read
+const READ_AFTER = 1000; // milliseconds a dot must have been followed before its code is read (less, as the steps are shorter)
+// A light takes a moment to change colour in the pictures: what a picture shows counts for a
+// step only from this share of the way through it, to this.
+// With the camera at 60 pictures a second the steps are made shorter (QUICK: under this many
+// milliseconds, of late), and the change, which takes as long as ever, is a bigger share of them. There
+// it is counted in milliseconds, as measured on three walks at the ordinary pace, by night and
+// by day: the old colour begins to go 12 ms before the clock's own mark for the step, and the
+// new one is there 14 to 16 ms after it.
+const SETTLED = 0.12;
+const UNTIL = 0.95;
+const QUICK = 110;
+const SETTLED_MS = 15.6;
+const UNTIL_MS = 12;
 // How much one step of a dot speaks for a light, as the gain in likelihood over a dot that is red
 // or blue at random. Blue films stronger than red, so with the camera close, a red bulb beside a
 // blue one is often seen blue (its neighbour's glow lies over its own): that is SPOILED, and it
@@ -53,7 +67,8 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
   const sent = []; // [step counted from the start, when it was sent]
   const tracks = []; // { id, obs: [picture, x, y, colour (+1 red, -1 blue, 0 neither), size], p, v, last, light, parts }
   let live = [];
-  let clock = null; // { lag, fit, step: Int32Array, through: Float32Array, upTo }
+  let clock = null; // { lag, fit, pace, step: Int32Array, through: Float32Array, clean: Uint8Array }
+  let per = 1; // pictures to a thirtieth of a second, as the last second of them came
 
   // Where a point of picture a falls in picture b if the camera only turned.
   function carried(p, a, b) {
@@ -78,6 +93,12 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
     const j = times.length;
     times.push(time);
     turns.push(turning);
+    if (j % 30 === 29) {
+      const gaps = [];
+      for (let q = j - 28; q <= j; q++) gaps.push(times[q] - times[q - 1]);
+      gaps.sort((a, b) => a - b);
+      per = Math.min(4, Math.max(1, Math.round(33.3 / gaps[14])));
+    }
     let red = 0;
     let coloured = 0;
     const d = [];
@@ -96,11 +117,36 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
     // Each followed dot takes the nearest dot found, the longest-followed choosing first among
     // equals.
     const cand = [];
+    // (By day there are some hundreds of each, in every picture: the dots are put in bands
+    // across the picture first, so that a followed dot is tried only against those near it.)
+    const bands = new Map();
+    for (let i = 0; i < d.length; i++) {
+      const b = Math.floor(d[i][1] / GATE);
+      const band = bands.get(b);
+      if (band) band.push(i);
+      else bands.set(b, [i]);
+    }
     live.forEach((tr, a) => {
-      for (let i = 0; i < d.length; i++) {
-        const dist = Math.hypot(d[i][0] - tr.p[0], d[i][1] - tr.p[1]);
-        if (dist < GATE) cand.push([dist - 0.02 * Math.min(tr.obs.length, 100), a, i]);
+      const [px, py] = tr.p;
+      const b = Math.floor(py / GATE);
+      const found = [];
+      for (let near = b - 1; near <= b + 1; near++) {
+        const band = bands.get(near);
+        if (!band) continue;
+        for (const i of band) {
+          const dx = d[i][0] - px;
+          if (dx >= GATE || dx <= -GATE) continue;
+          const dist = Math.hypot(dx, d[i][1] - py);
+          if (dist < GATE) found.push(i, dist);
+        }
       }
+      // In the dots' own order, as if each had been tried in turn.
+      if (found.length > 2) {
+        const order = [];
+        for (let q = 0; q < found.length; q += 2) order.push(q);
+        order.sort((x, y) => found[x] - found[y]);
+        for (const q of order) cand.push([found[q + 1] - 0.02 * Math.min(tr.obs.length / per, 100), a, found[q]]);
+      } else if (found.length) cand.push([found[1] - 0.02 * Math.min(tr.obs.length / per, 100), a, found[0]]);
     });
     cand.sort((p, q) => p[0] - q[0]);
     const taken = new Uint8Array(d.length);
@@ -121,7 +167,7 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
       tracks.push(tr);
       live.push(tr);
     }
-    live = live.filter((tr) => j - tr.last <= (tr.obs.length >= 6 ? LOST : 3));
+    live = live.filter((tr) => j - tr.last <= (tr.obs.length >= 6 * per ? LOST : 3) * per);
     return live.filter((tr) => tr.last === j).map((tr) => ({ id: tr.id, x: tr.p[0], y: tr.p[1], light: tr.light }));
   }
 
@@ -131,14 +177,23 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
     if (sent.length < steps || n < 60) return null;
     const stepOf = new Int32Array(n);
     const through = new Float32Array(n);
+    const clean = new Uint8Array(n); // 1 where the picture shows its step plainly, not the change into it or out of it
+    // How long the steps are of late.
+    const gaps = [];
+    for (let s = Math.max(1, sent.length - 33); s < sent.length; s++) gaps.push(sent[s][1] - sent[s - 1][1]);
+    gaps.sort((a, b) => a - b);
+    const pace = gaps.length ? gaps[gaps.length >> 1] : hold;
     const lay = (lag) => {
       let s = 0;
       for (let j = 0; j < n; j++) {
         while (s + 1 < sent.length && sent[s + 1][1] + lag <= times[j]) s++;
         const from = sent[s][1] + lag;
-        const to = s + 1 < sent.length ? sent[s + 1][1] + lag : from + hold;
+        const to = s + 1 < sent.length ? sent[s + 1][1] + lag : from + (pace < QUICK ? pace : hold);
+        const long = to - from;
         stepOf[j] = times[j] >= from ? sent[s][0] : -1;
-        through[j] = (times[j] - from) / (to - from);
+        through[j] = (times[j] - from) / long;
+        const [lo, hi] = pace < QUICK ? [Math.max(SETTLED, SETTLED_MS / long), Math.min(UNTIL, 1 - UNTIL_MS / long)] : [SETTLED, UNTIL];
+        clean[j] = stepOf[j] >= 0 && through[j] > lo && through[j] < hi ? 1 : 0;
       }
     };
     const fit = (lag) => {
@@ -164,7 +219,7 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
       if (c > best[0]) best = [c, lag];
     }
     lay(best[1]);
-    clock = { lag: best[1], fit: best[0], step: stepOf, through };
+    clock = { lag: best[1], fit: best[0], pace, step: stepOf, through, clean };
     return clock;
   }
 
@@ -172,11 +227,11 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
   const shown = (light, k) => patterns[light][k % steps];
   // What a followed dot showed at each step it was seen in: Map step -> 'R', 'B' or '?'.
   function statesOf(tr) {
-    const { step: stepOf, through } = clock;
+    const { step: stepOf, clean } = clock;
     const red = new Map();
     const blue = new Map();
     for (const [j, , , sign] of tr.obs) {
-      if (stepOf[j] < 0 || !(through[j] > 0.12 && through[j] < 0.95)) continue; // not while the lights are changing
+      if (!clean[j]) continue; // not while the lights are changing
       if (sign > 0) red.set(stepOf[j], (red.get(stepOf[j]) || 0) + 1);
       else if (sign < 0) blue.set(stepOf[j], (blue.get(stepOf[j]) || 0) + 1);
     }
@@ -259,8 +314,8 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
     for (const tr of tracks) {
       if (all || !tr.settled) {
         const lasted = times[tr.obs[tr.obs.length - 1][0]] - times[tr.obs[0][0]];
-        const over = now - tr.last > LOST;
-        if (lasted >= READ_AFTER) {
+        const over = now - tr.last > LOST * per;
+        if (lasted >= (clock.pace < QUICK ? 7.7 * clock.pace : READ_AFTER)) {
           tr.parts = readOne(tr);
           tr.light = tr.parts ? tr.parts[tr.parts.length - 1].light : null; // the light it is now
         } else if (!over) continue;
@@ -364,9 +419,8 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
       for (let n = tr.obs.length - 1; n >= 0 && tr.obs[n][0] >= from; n--) {
         const [j, , , sign] = tr.obs[n];
         if (j >= upTo) continue;
-        const k = clock.step[j];
-        if (k < 0 || !(clock.through[j] > 0.12 && clock.through[j] < 0.95)) continue;
-        t[!sign ? 2 : sign === shown(tr.light, k) ? 0 : 1]++;
+        if (!clock.clean[j]) continue;
+        t[!sign ? 2 : sign === shown(tr.light, clock.step[j]) ? 0 : 1]++;
       }
     }
     return tally;

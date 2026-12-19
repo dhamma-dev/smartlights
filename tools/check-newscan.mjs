@@ -30,8 +30,10 @@ const COUNT = 60;
 const W = 720;
 const H = 1280;
 const FOCAL = 0.674 * H;
-const HOLD = 130;
+let HOLD = 130; // milliseconds a step is shown
+let RATE = 30; // pictures a second
 const SHOWN_AFTER = 80; // milliseconds from a step being sent to the camera showing it
+const CHANGING = 12; // and for this long before that, a picture shows the light without a colour (it is changing)
 let CODE = 'even';
 let STEPS = 0;
 let shows = [];
@@ -53,6 +55,8 @@ function colourAt(i, time, sentAt) {
   let k = -1;
   for (let s = 0; s < sentAt.length && sentAt[s] + SHOWN_AFTER <= time; s++) k = s;
   if (k < 0) return 0;
+  // Caught changing to another colour: neither the one nor the other.
+  if (k + 1 < sentAt.length && sentAt[k + 1] + SHOWN_AFTER - time < CHANGING && shows[i][k % STEPS] !== shows[i][(k + 1) % STEPS]) return 0;
   return shows[i][k % STEPS] > 0 ? 120 : -120;
 }
 
@@ -67,8 +71,8 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stil
     follower.step(k, sentAt[k]);
   }
   const cameras = [];
-  for (let n = 0; n < seconds * 30; n++) {
-    const time = 200 + (n * 1000) / 30;
+  for (let n = 0; n < seconds * RATE; n++) {
+    const time = 200 + (n * 1000) / RATE;
     const t = time / 1000;
     // Round the front of the tree, from one side of the window to the other; for a while, perhaps,
     // standing in one spot and swaying a few centimetres from side to side.
@@ -127,7 +131,7 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stil
 // with the more sightings, looking now at one spot and now at another four degrees from it (so
 // that no one place fits it), the second looking steadily at the light.
 function withMisfit(job, cameras, { light, from, to }) {
-  const during = job.pictures.map((n, k) => [k, 0.2 + n / 30]).filter(([, t]) => t >= from && t < to).map(([k]) => k);
+  const during = job.pictures.map((n, k) => [k, 0.2 + n / RATE]).filter(([, t]) => t >= from && t < to).map(([k]) => k);
   const ids = [9e6, 9e6 + 1];
   const look = (k, at) => {
     const C = cameras[job.pictures[k]];
@@ -162,11 +166,15 @@ function unlikePairs() {
 }
 
 let failed = false;
-for (const code of ['even', 'paired']) {
+// Each pattern at the ordinary pace, and the one in use with the camera at 60 pictures a second
+// and shorter steps ("Faster": five pictures to a step; and four, which is tighter than it uses).
+for (const [code, rate, hold] of [['even', 30, 130], ['paired', 30, 130], ['even', 60, 83], ['even', 60, 66]]) {
 CODE = code;
+RATE = rate;
+HOLD = hold;
 ({ steps: STEPS, shows } = makePattern(COUNT, CODE));
 const unlike = unlikePairs();
-console.log(`the "${CODE}" pattern, ${STEPS} steps a round:`);
+console.log(`the "${CODE}" pattern, ${STEPS} steps a round, ${RATE} pictures a second, steps of ${HOLD} ms:`);
 for (const [label, options, least] of [
   // (A light or two may come out on its glint, 4 cm from the bulb, where the bulb's own dot was
   // swapped with others too often to be read: hence "worst under 5".)
@@ -179,14 +187,14 @@ for (const [label, options, least] of [
 ]) {
   const { follower, cameras } = walk(options);
   const read = follower.read();
-  let job = follower.sightings(4);
+  let job = follower.sightings((4 * RATE) / 30);
   if (options.misfit) job = withMisfit(job, cameras, options.misfit);
   if (options.thin) {
     // Of every other picture in that stretch, only the first sighting is kept. (The pictures
     // between keep the walk in one piece, so those thin ones are still in the solve.)
     const had = new Set();
     job = { ...job, sightings: job.sightings.filter(([k]) => {
-      const t = 0.2 + job.pictures[k] / 30;
+      const t = 0.2 + job.pictures[k] / RATE;
       if (t < options.thin.from || t >= options.thin.to || k % 2) return true;
       return !had.has(k) && !!had.add(k);
     }) };

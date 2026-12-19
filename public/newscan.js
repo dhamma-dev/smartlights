@@ -18,6 +18,19 @@ import { weavePlain, asLayout } from './weave.js';
 import { flatten } from './angle.js';
 
 const HOLD = 130; // milliseconds each step of the pattern is shown
+// With the camera at 60 pictures a second (`quick`), a step can be shorter and still be in enough
+// pictures, and a light is read in less time. A light takes some 25 ms to change colour on film
+// whatever the pace, and a step's colour is taken from two pictures at least that agree: five
+// pictures to a step leaves three or four clear of the change (four would leave two or three,
+// and little to spare). So a step is shown for as long as five pictures take to come, as they are
+// really coming (a phone that cannot keep up with every one gets longer steps again), never for
+// less than HOLD_QUICK, and never for longer than at the ordinary pace. ?per=4 in the page's
+// address tries another number of pictures to a step.
+const PER_STEP = Math.min(8, Math.max(2, Number(new URLSearchParams(globalThis.location?.search).get('per')) || 5));
+const HOLD_QUICK = Math.round(PER_STEP * 16);
+// The dots found in every picture are kept for the recording as whole numbers, up to this many of
+// them in all (a long walk by day at 60 pictures a second would otherwise fill the phone's memory).
+const KEPT_MOST = 24e6;
 const LONGEST = 240000; // the walk is stopped after this long
 // How bright the lights are driven. Red is driven harder because cameras see it more weakly than
 // blue. (On the first real walk, 18 Dec, this level showed a third more lights than a dimmer one.)
@@ -32,7 +45,7 @@ const CAMERA_LAG = 30; // milliseconds the pictures run behind the motion readin
 // later), and the codes of the dots being followed are read this often.
 const SOLVE_EVERY = 700;
 const READ_EVERY = 250;
-const STUCK = 150; // pictures (five seconds) a light may be followed, read and still not placed before the walker is told
+const STUCK = 150; // pictures (five seconds, at thirty a second) a light may be followed, read and still not placed before the walker is told
 // Which pattern the lights blink (pattern.js). ?paired in the page's address brings back the one
 // the first walks were made with, should the new one ever need comparing with it.
 const CODE = new URLSearchParams(globalThis.location?.search).has('paired') ? 'paired' : 'even';
@@ -217,6 +230,34 @@ async function cameraNotes(video) {
   return notes;
 }
 
+// Sets the camera to 60 pictures a second, if it can be with the picture otherwise as it is.
+// Resolves to what came of it, for the notes: { ok, was, now } or { ok: false, why }.
+async function quicken(video) {
+  const out = { ok: false };
+  try {
+    const track = video.srcObject.getVideoTracks()[0];
+    out.was = track.getSettings?.();
+    const most = track.getCapabilities?.().frameRate?.max;
+    if (!(most >= 50)) throw new Error(`this camera gives ${most ?? 'an unknown number of'} pictures a second at most`);
+    const asked = track.getConstraints?.() || {};
+    const shape = [video.videoWidth, video.videoHeight];
+    await track.applyConstraints({ ...asked, frameRate: { ideal: 60 } });
+    await sleep(400); // the first pictures after the change
+    if (video.videoWidth !== shape[0] || video.videoHeight !== shape[1]) {
+      // A picture of another shape is another view of the lights than the scan knows: back as it was.
+      const became = `${video.videoWidth}x${video.videoHeight}`;
+      await track.applyConstraints(asked).catch(() => {});
+      await sleep(400);
+      throw new Error(`the picture became ${became}`);
+    }
+    out.now = track.getSettings?.();
+    out.ok = true;
+  } catch (err) {
+    out.why = err.message;
+  }
+  return out;
+}
+
 // The map is worked out off the page's own thread where the browser allows, so the pictures keep
 // being followed meanwhile; otherwise on the page, between pictures.
 function createSolver() {
@@ -261,10 +302,15 @@ function createSolver() {
 //   in place of the camera, the lights and the motion readings; replay.speed sets how fast.
 // lab: for the simulator, which has no motion readings to give: { turning(): the camera's
 //   turning now (nine numbers, as turning.js gives), focal: as a share of the picture's height }.
-// Returns { count, aspect, points, solved, seen, seconds, pictures }: a viewpoint from where the
-// walk began (aspect, points) and the map itself (solved: { points, sure, pictures, seconds }).
-export async function newScan({ video, count, sendFrame, signal, until, onStatus, onProgress, motion, replay = null, lab = null }) {
+// quick: the camera at 60 pictures a second and the steps of the pattern shorter, where the camera
+//   can (in the lab, the simulator's pictures are taken as they come).
+// Returns { count, aspect, points, solved, seen, seconds, pictures, quick }: a viewpoint from where
+// the walk began (aspect, points) and the map itself (solved: { points, sure, pictures, seconds });
+// quick is null unless asked for, else { ok, why, rate, hold }: whether the camera took the
+// setting (and why not), the pictures a second that came, and how long a step was shown at the end.
+export async function newScan({ video, count, sendFrame, signal, until, onStatus, onProgress, motion, replay = null, lab = null, quick = false }) {
   const asked = replay ? ['replayed', 'replayed'] : await motion;
+  const fast = replay || !quick ? null : lab ? { ok: true, lab: true } : await quicken(video);
   const W = replay ? replay.picture[0] : Math.min(720, video.videoWidth);
   const H = replay ? replay.picture[1] : Math.round((W * video.videoHeight) / video.videoWidth);
   const screenAngle = replay ? replay.screen?.angle || 0 : screen.orientation?.angle || 0;
@@ -294,6 +340,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const plain = [0, 0, 0];
   const readings = []; // [seconds in, ...painted, ...plain] at each look, for the notes
   let checkedAt = 0;
+  let fedAt = null; // when the last picture was taken
+  let hold = HOLD; // how long a step is shown just now
+  let rate = null; // pictures a second, of late (measured only with `quick`)
 
   // Reads the codes and works the map out from one picture in every `every`.
   const work = async (every, all = true, readied = null) => {
@@ -313,6 +362,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     const R = lab ? lab.turning() : turning.at(time - CAMERA_LAG);
     const live = follower.picture(time, R, dots);
     const now = performance.now();
+    // This picture's share of a thirtieth of a second: a half with the camera at 60 a second.
+    const share = fedAt !== null && time - fedAt < 25 ? 0.5 : 1;
+    fedAt = time;
     if (now - readAt > READ_EVERY && follower.pictures > 60) {
       follower.read(false);
       readAt = performance.now();
@@ -340,7 +392,8 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
             readings.push([seconds, ...kept.picked, ...kept.rest]);
             const all = (t) => t[0] + t[1] + t[2];
             const bad = (t) => (t[1] + t[2]) / Math.max(1, all(t));
-            if (all(inPaint) >= 600 && all(plain) >= 600 && bad(inPaint) > bad(plain) + PAINT_COSTS) {
+            // (Not on the word of a few lights: one that is half hidden reads badly, painted or not.)
+            if (painted.size >= Math.min(20, count / 3) && all(inPaint) >= 600 && all(plain) >= 600 && bad(inPaint) > bad(plain) + PAINT_COSTS) {
               painting = false;
               paintStopped = { seconds, painted: inPaint, plain };
             }
@@ -386,7 +439,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     let stuck = 0;
     for (const d of live) {
       if (d.light !== null && !is(d)) {
-        const n = (waited.get(d.light) || 0) + 1;
+        const n = (waited.get(d.light) || 0) + share;
         waited.set(d.light, n);
         if (n > STUCK) stuck++;
       }
@@ -397,7 +450,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     return points;
   };
   let still = false;
-  const show = (points, seconds) => onProgress({ points, placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, onTree: painting && !replay });
+  const show = (points, seconds) => onProgress({ points, placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, onTree: painting && !replay, quick: hold < 110 });
   const SAY = 'Move steadily round the lights, as far round as you can get, keeping them in the picture. On the tree, a light blinks red and green once it is placed, a couple of seconds after the camera has a clear view of it, and red and blue until then. When everything in view is green, move on; keep stepping sideways rather than turning on the spot.';
   // A step of the pattern as it is sent: the placed lights with their blue shown as green.
   const [paintGreen, paintBlue] = PAINT ? [Math.round(255 * PAINT.green), Math.round(255 * PAINT.blue)] : [0, 0];
@@ -413,7 +466,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   };
 
   const notes = {
-    kind: 'new scan', agent: navigator.userAgent, count, code, steps: steps.length, bits, hold: HOLD, level: LEVEL, paint: PAINT, focal: FOCAL,
+    kind: 'new scan', agent: navigator.userAgent, count, code, steps: steps.length, bits, hold: HOLD, level: LEVEL, paint: PAINT, focal: FOCAL, quick: fast && { ...fast, per: PER_STEP },
     picture: [W, H], screen: { angle: screenAngle, type: screen.orientation?.type ?? null, ratio: devicePixelRatio },
     motionAsked: asked, clock: { origin: performance.timeOrigin, wall: Date.now(), now: performance.now() },
   };
@@ -446,8 +499,11 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     const sensors = watchMotion((time, alpha, beta, gamma) => turning.add(time, alpha, beta, gamma));
     const sent = []; // [round, step, when asked, when answered]
     const frames = []; // per picture: when, the browser's notes on it, time spent, the lights found
+    let kept = 0; // numbers kept in `frames` so far
     let going = true;
     let failure = null;
+    const holds = []; // [seconds in, the length of a step from then on], for the notes
+    const came = []; // when the last pictures came
     const player = (async () => {
       try {
         let due = performance.now();
@@ -460,7 +516,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
             const after = performance.now();
             sent.push([round, s, Math.round(before * 10) / 10, Math.round(after * 10) / 10]);
             follower.step(round * steps.length + s, after);
-            due = Math.max(due + HOLD, performance.now() + HOLD * 0.5);
+            // (A step sent late is not made up for at the cost of the next: that one is still
+            // shown for half its time at least, three quarters where the steps are short.)
+            due = Math.max(due + hold, performance.now() + hold * (hold < 110 ? 0.75 : 0.5));
           }
         }
       } catch (err) {
@@ -479,10 +537,20 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
           const began = performance.now();
           ctx.drawImage(video, 0, 0, W, H);
           const lights = find(ctx.getImageData(0, 0, W, H).data);
-          const flat = [];
-          for (const l of lights) flat.push(Math.round(l[0] * 10), Math.round(l[1] * 10), l[2], Math.round(l[3]), Math.round(l[4] * 100));
-          const r = (v) => (typeof v === 'number' ? Math.round(v * 10) / 10 : null);
-          frames.push([r(now), r(meta?.presentationTime), r(meta?.mediaTime * 1000), r(meta?.captureTime), meta?.presentedFrames ?? null, r(performance.now() - began), flat]);
+          if (kept + lights.length * 5 <= KEPT_MOST) {
+            const flat = new Int16Array(lights.length * 5);
+            for (let i = 0, k = 0; i < lights.length; i++) {
+              const l = lights[i];
+              flat[k++] = Math.round(l[0] * 10);
+              flat[k++] = Math.round(l[1] * 10);
+              flat[k++] = l[2];
+              flat[k++] = Math.round(l[3]);
+              flat[k++] = Math.round(l[4] * 100);
+            }
+            kept += flat.length;
+            const r = (v) => (typeof v === 'number' ? Math.round(v * 10) / 10 : null);
+            frames.push([r(now), r(meta?.presentationTime), r(meta?.mediaTime * 1000), r(meta?.captureTime), meta?.presentedFrames ?? null, r(performance.now() - began), flat]);
+          } else notes.cut ??= frames.length; // the recording ends at this picture; the scan goes on
           resolve({ time: meta?.presentationTime ?? now, lights });
         };
         const timer = setTimeout(() => take(performance.now(), null), 250);
@@ -491,9 +559,10 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
 
     let walking = true;
     let allAt = null; // when the last light was placed, if every one is
+    let shownAt = 0;
     until.then(() => (walking = false));
     const started = performance.now();
-    onStatus(SAY);
+    onStatus(fast?.ok ? SAY.replace('a couple of seconds', 'a second or so') : SAY);
     try {
       while (walking && performance.now() - started < LONGEST) {
         if (signal?.aborted) throw new Error('Scan cancelled');
@@ -506,14 +575,32 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
         if (seconds > 1.5 && !turning.readings && !lab) {
           throw new Error(`The phone is giving no motion readings, which this scan needs (it answered "${asked.join(', ')}"). Close this tab, open the page afresh, and tap Allow when it asks about motion.`);
         }
-        show(feed(time, lights), seconds);
+        const points = feed(time, lights);
+        // The screen is drawn thirty times a second at most: the time is the pictures'.
+        if (time - shownAt > 30 || time < shownAt) (show(points, seconds), (shownAt = time));
+        if (fast?.ok) {
+          // How fast the pictures are really coming, stalls left out, sets how long a step is shown.
+          came.push(time);
+          if (came.length > 46) came.shift();
+          let [sum, n] = [0, 0];
+          for (let i = 1; i < came.length; i++) {
+            const gap = came[i] - came[i - 1];
+            if (gap > 0 && gap < 100) ((sum += gap), n++);
+          }
+          if (n >= 30) {
+            rate = (1000 * n) / sum;
+            const now = Math.round(Math.min(HOLD, Math.max(HOLD_QUICK, (PER_STEP * sum) / n)));
+            if (Math.abs(now - (holds.length ? holds[holds.length - 1][1] : HOLD)) >= 4 && holds.length < 400) holds.push([Math.round(seconds * 10) / 10, now]);
+            hold = now;
+          }
+        }
       }
     } catch (err) {
       stopped = err;
     }
     going = false;
     await player;
-    Object.assign(notes, { seconds: Math.round(seconds * 10) / 10, sent, frames, ...sensors.stop() });
+    Object.assign(notes, { seconds: Math.round(seconds * 10) / 10, sent, frames, holds, rate: rate && Math.round(rate * 10) / 10, ...sensors.stop() });
   }
   Object.assign(notes, { solves, troubles, painted: [...painted], readings, paintStopped });
   if (stopped) {
@@ -566,10 +653,18 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     count, aspect: flat.aspect, points: flat.points,
     solved: { points: layout.points.map((p) => p.map(short)), sure: layout.sure, pictures: follower.pictures, seconds: Math.round(seconds) },
     seen: made.seen, seconds, pictures: follower.pictures,
+    quick: fast && { ok: fast.ok, why: fast.why ?? null, rate: rate && Math.round(rate), hold },
   };
 }
 
-// Hands what the phone saw to the server.
+// Hands what the phone saw to the server. The pictures' dots are by far the most of it: they are
+// written out a picture at a time, so that the whole is never held as one piece of text.
 async function send(notes) {
-  await fetch(`/api/recording/${Date.now()}.json`, { method: 'POST', body: JSON.stringify(notes) });
+  const { frames = [], ...rest } = notes;
+  const parts = [JSON.stringify(rest).slice(0, -1), ',"frames":['];
+  frames.forEach((f, i) => {
+    parts.push(`${i ? ',' : ''}${JSON.stringify(f.slice(0, 6)).slice(0, -1)},[${Array.prototype.join.call(f[6], ',')}]]`);
+  });
+  parts.push(']}');
+  await fetch(`/api/recording/${Date.now()}.json`, { method: 'POST', body: new Blob(parts, { type: 'text/plain' }) });
 }
