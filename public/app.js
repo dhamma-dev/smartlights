@@ -503,7 +503,7 @@ async function runPaint(motion) {
         const advice = now.still ? 'still' : now.quiet > 20 && now.placed > 0.6 * state.count ? 'quiet' : 'walk';
         if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1]) {
           shownPlaced = [now.placed, advice];
-          const todo = now.onTree ? 'still red and blue on the tree' : 'not green on screen';
+          const todo = now.onTree ? 'still blinking blue on the tree' : 'not green on screen';
           say(`${now.placed} of ${state.count} lights placed. ` + {
             still: 'Some lights here have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
             quiet: `No new one for a while. If the ones ${todo} cannot be reached, tap Finish: they are put between their neighbours.`,

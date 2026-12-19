@@ -6,8 +6,8 @@ onmessage = ({ data }) => {
   let made = null;
   try {
     made = weavePlain(data.job);
-  } catch {
-    made = null;
+  } catch (err) {
+    made = { trouble: String(err?.stack ?? err).slice(0, 400) };
   }
   postMessage({ id: data.id, made });
 };

@@ -5,7 +5,12 @@
 //   - a stretch in the middle of the walk where the camera swings away and every dot is lost;
 //   - the walker standing in one spot for a while, swaying a little, with some lights in view
 //     only then (so that there is next to nothing to tell how far off they are);
-//   - bulbs so close in the picture that a red one beside a blue one mostly films blue.
+//   - bulbs so close in the picture that a red one beside a blue one mostly films blue;
+//   - among the lights seen only while standing, one whose dot fits no one place (followed across
+//     a swap, say), with a second dot of the same light after it;
+//   - two seconds in which the phone's turning is given wrongly, and two more in which only one
+//     light is seen in each picture: nothing fixes the camera's spot in those pictures, and it
+//     must be left out, not put somewhere absurd.
 //
 //   node tools/check-newscan.mjs
 
@@ -50,7 +55,7 @@ function colourAt(i, time, sentAt) {
   return red ? 120 : -120;
 }
 
-function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], drowned = [] }) {
+function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], drowned = [], shakenFrom = -1, shakenTo = -1 }) {
   const partner = new Map(drowned.flatMap(([a, b]) => [[a, b], [b, a]]));
   const stood = Math.max(0, stillTo - stillFrom);
   seed = 7;
@@ -104,9 +109,38 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stil
       });
       strays.forEach((p) => see(p, 0, 30));
     }
-    follower.picture(time, R, dots);
+    // The turning as the phone gives it: for a while, perhaps, some twenty degrees out, and
+    // differently in every picture.
+    let given = R;
+    if (t >= shakenFrom && t < shakenTo) {
+      const by = 0.35 * (random() < 0.5 ? -1 : 1) + noise(0.1);
+      const [c, sn] = [Math.cos(by), Math.sin(by)]; // about the upright
+      given = [c * R[0] - sn * R[3], c * R[1] - sn * R[4], c * R[2] - sn * R[5], sn * R[0] + c * R[3], sn * R[1] + c * R[4], sn * R[2] + c * R[5], R[6], R[7], R[8]];
+    }
+    follower.picture(time, given, dots);
   }
   return { follower, cameras };
+}
+
+// Adds to a job two dots that blinked one light's code while the walker stood still: the first,
+// with the more sightings, looking now at one spot and now at another four degrees from it (so
+// that no one place fits it), the second looking steadily at the light.
+function withMisfit(job, cameras, { light, from, to }) {
+  const during = job.pictures.map((n, k) => [k, 0.2 + n / 30]).filter(([, t]) => t >= from && t < to).map(([k]) => k);
+  const ids = [9e6, 9e6 + 1];
+  const look = (k, at) => {
+    const C = cameras[job.pictures[k]];
+    const R = job.turning[k];
+    const v = at.map((x, c) => x - C[c]);
+    const far = Math.hypot(...v);
+    return [0, 1, 2].map((c) => (R[c] * v[0] + R[3 + c] * v[1] + R[6 + c] * v[2]) / far); // into the camera's own frame
+  };
+  const P = lights[light];
+  const [beside, other] = [1, -1].map((side) => [P[0] + side * 0.012, P[1] + side * 0.012, P[2] + side * 0.012]); // two degrees apart
+  const sightings = [...job.sightings];
+  during.forEach((k, n) => sightings.push([k, ids[0], ...look(k, n % 2 ? beside : other)]));
+  during.filter((_, n) => n % 3 === 0).forEach((k) => sightings.push([k, ids[1], ...look(k, P)]));
+  return { ...job, sightings, lightOf: new Map([...job.lightOf, [ids[0], light], [ids[1], light]]), sizeOf: new Map([...job.sizeOf, [ids[0], 22], [ids[1], 22]]) };
 }
 
 // Pairs of lights whose codes differ in many bits: those are the ones that spoil each other most.
@@ -132,12 +166,32 @@ for (const [label, options, least] of [
   ['the same, with three seconds in the middle when every dot is lost', { blindFrom: 19, blindTo: 22 }, 57],
   ['the same, standing still for ten seconds, with six lights in view only then', { seconds: 50, stillFrom: 18, stillTo: 28, onlyThen: [8, 9, 23, 24, 40, 41] }, 59],
   ['the same, with four pairs of bulbs where red beside blue films blue', { drowned: unlike }, 59],
+  ['standing still again, with a dot among those seen only then that fits no one place', { seconds: 50, stillFrom: 18, stillTo: 28, onlyThen: [8, 9, 23, 24, 40, 41], misfit: { light: 23, from: 18, to: 28 } }, 59],
+  ['one walk, with two seconds of the phone\'s turning given wrongly, and two with one light to a picture', { shakenFrom: 21, shakenTo: 23, thin: { from: 30, to: 32 } }, 57],
 ]) {
   const { follower, cameras } = walk(options);
   const read = follower.read();
-  const job = follower.sightings(4);
+  let job = follower.sightings(4);
+  if (options.misfit) job = withMisfit(job, cameras, options.misfit);
+  if (options.thin) {
+    // Of every other picture in that stretch, only the first sighting is kept. (The pictures
+    // between keep the walk in one piece, so those thin ones are still in the solve.)
+    const had = new Set();
+    job = { ...job, sightings: job.sightings.filter(([k]) => {
+      const t = 0.2 + job.pictures[k] / 30;
+      if (t < options.thin.from || t >= options.thin.to || k % 2) return true;
+      return !had.has(k) && !!had.add(k);
+    }) };
+  }
   const began = performance.now();
-  const made = weave(job.sightings, job.turning, job.lightOf, { count: COUNT, sizeOf: job.sizeOf });
+  let made = null;
+  try {
+    made = weave(job.sightings, job.turning, job.lightOf, { count: COUNT, sizeOf: job.sizeOf });
+  } catch (err) {
+    console.log(`FAIL ${label}: the weaving broke down: ${String(err?.stack ?? err).split('\n').slice(0, 3).join(' ')}`);
+    failed = true;
+    continue;
+  }
   const ms = Math.round(performance.now() - began);
   if (!made) {
     console.log(`FAIL ${label}: no map`);
@@ -172,9 +226,11 @@ for (const [label, options, least] of [
   const R = job.turning[k];
   const spot = standing(mine.map((s) => made.lights[job.lightOf.get(s[1])].at), mine.map((s) => [0, 3, 6].map((r) => R[r] * s[2] + R[r + 1] * s[3] + R[r + 2] * s[4])));
   const spotOff = spot ? 100 * Math.hypot(...to(spot.at).map((v, j) => v - cameras[job.pictures[k]][j])) : Infinity;
-  const ok = read.fit > 0.9 && read.lights >= least && placed.length >= least && typical < 0.3 && worst < 5 && cams[cams.length >> 1] < 0.5 && spotOff < 1 && layout.points.length === COUNT && made.joined === made.parts;
+  // No camera may be put somewhere absurd: lines of sight are afterwards drawn from them.
+  const worstCam = cams[cams.length - 1];
+  const ok = read.fit > 0.9 && read.lights >= least && placed.length >= least && typical < 0.3 && worst < 5 && cams[cams.length >> 1] < 0.5 && worstCam < 25 && spotOff < 1 && layout.points.length === COUNT && made.joined === made.parts;
   if (!ok) failed = true;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: codes read for ${read.lights} of ${COUNT} lights (clock fit ${read.fit.toFixed(2)}, ${read.lag} ms), ${placed.length} placed in ${made.parts} part(s), ` +
-    `typically ${typical.toFixed(2)} cm off, worst ${worst.toFixed(1)}; camera typically ${cams[cams.length >> 1].toFixed(2)} cm off, one picture's spot ${spotOff.toFixed(2)}; ${job.sightings.length} sightings, ${ms} ms`);
+    `typically ${typical.toFixed(2)} cm off, worst ${worst.toFixed(1)}; camera typically ${cams[cams.length >> 1].toFixed(2)} cm off (worst ${worstCam.toFixed(1)}), one picture's spot ${spotOff.toFixed(2)}; ${job.sightings.length} sightings, ${ms} ms`);
 }
 process.exit(failed ? 1 : 0);
