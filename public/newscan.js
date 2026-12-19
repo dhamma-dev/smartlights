@@ -18,6 +18,48 @@ import { weavePlain, asLayout } from './weave.js';
 import { flatten } from './angle.js';
 
 const HOLD = 130; // milliseconds each step of the pattern is shown
+// A phone may restart a page that asks too much of it, and the page then comes back looking much
+// as it does after a scan: lights playing, a map on screen. So what a scan under way has got to
+// is noted every few seconds, in the page's own storage (for the page to say, when it next
+// starts, that the scan before was cut short) and on the server (to be looked into).
+const MARK = 'scanning';
+const TRACE_EVERY = 5; // seconds
+export const scanMark = {
+  // The scan that was under way when the page was last closed or restarted, if one was:
+  // { name, stage, at, seconds, placed, quick, rate }. The note of it is cleared.
+  read() {
+    try {
+      const left = JSON.parse(localStorage.getItem(MARK));
+      localStorage.removeItem(MARK);
+      return left && typeof left === 'object' ? left : null;
+    } catch {
+      return null;
+    }
+  },
+  set(note) {
+    try {
+      localStorage.setItem(MARK, JSON.stringify(note));
+    } catch {
+      // (storage full or shut off: the scan goes on without the note)
+    }
+  },
+  // A stage of the page's own, after the scan has handed its map back.
+  stage(stage) {
+    try {
+      const left = JSON.parse(localStorage.getItem(MARK));
+      if (left) scanMark.set({ ...left, stage, at: Date.now() });
+    } catch {
+      // (as above)
+    }
+  },
+  clear() {
+    try {
+      localStorage.removeItem(MARK);
+    } catch {
+      // (as above)
+    }
+  },
+};
 // With the camera at 60 pictures a second (`quick`), a step can be shorter and still be in enough
 // pictures, and a light is read in less time. A light takes some 25 ms to change colour on film
 // whatever the pace, and a step's colour is taken from two pictures at least that agree: five
@@ -347,8 +389,9 @@ function createSolver() {
 //   turning now (nine numbers, as turning.js gives), focal: as a share of the picture's height }.
 // quick: the camera at 60 pictures a second and the steps of the pattern shorter, where the camera
 //   can (in the lab, the simulator's pictures are taken as they come).
-// Returns { count, aspect, points, solved, seen, seconds, pictures, quick }: a viewpoint from where
+// Returns { count, aspect, points, solved, seen, seconds, pictures, quick, later }: a viewpoint from where
 // the walk began (aspect, points) and the map itself (solved: { points, sure, pictures, seconds });
+// `later()`, to be called once the map is saved, hands what the phone saw to the server;
 // quick is null unless asked for, else { ok, why, rate, hold }: whether the camera took the
 // setting (and why not), the pictures a second that came, and how long a step was shown at the end.
 export async function newScan({ video, count, sendFrame, signal, until, onStatus, onProgress, motion, replay = null, lab = null, quick = false }) {
@@ -530,6 +573,11 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   };
   let seconds = 0;
   let stopped = null;
+  // How far the scan has got, noted as it goes (see MARK above). The notes handed to the server
+  // go one after another under the name the whole recording will have, which replaces them.
+  let name = null;
+  let handed = Promise.resolve();
+  let trace = () => {};
 
   if (replay) {
     for (const r of replay.turned) turning.add(r[0], r[1], r[2], r[3]);
@@ -562,6 +610,20 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     let failure = null;
     const holds = []; // [seconds in, the length of a step from then on], for the notes
     const came = []; // when the last pictures came
+    name = `${Date.now()}.json`;
+    trace = (stage) => {
+      const at = Date.now();
+      const tenth = (v) => (typeof v === 'number' ? Math.round(v * 10) / 10 : null);
+      const now = {
+        kind: 'new scan', partial: true, stage, at, agent: notes.agent, count, quick: notes.quick, picture: notes.picture, video: notes.video, camera: notes.camera,
+        seconds: tenth(seconds), pictures: follower.pictures, rate: tenth(rate), hold, holds: holds.slice(-20), placed: placed.size, solves: solves.slice(-12), troubles: troubles.slice(-5), kept,
+      };
+      scanMark.set({ name, stage, at, seconds: now.seconds, placed: now.placed, quick: !!fast?.ok, rate: now.rate });
+      const body = JSON.stringify(now);
+      handed = handed.then(() => fetch(`/api/recording/${name}`, { method: 'POST', body, keepalive: true })).then(() => {}, () => {});
+    };
+    trace('walking');
+    let tracedAt = 0;
     const player = (async () => {
       try {
         let due = performance.now();
@@ -634,6 +696,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
         if (seconds > 1.5 && !turning.readings && !lab) {
           throw new Error(`The phone is giving no motion readings, which this scan needs (it answered "${asked.join(', ')}"). Close this tab, open the page afresh, and tap Allow when it asks about motion.`);
         }
+        if (seconds - tracedAt >= TRACE_EVERY) (trace('walking'), (tracedAt = seconds));
         const points = feed(time, lights);
         // The screen is drawn thirty times a second at most: the time is the pictures'.
         if (time - shownAt > 30 || time < shownAt) (show(points, seconds), (shownAt = time));
@@ -666,11 +729,13 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     solver.close();
     // Cancelled or broken off: no map is kept. What the phone saw is still handed over if the walk
     // had got anywhere, since a scan given up on is the one most worth looking into.
-    if (!replay && seconds > 10) send({ ...notes, stopped: stopped.message }).catch(() => {});
+    if (!replay && seconds > 10) send({ ...notes, stopped: stopped.message }, name, handed).catch(() => {});
+    else trace(`stopped: ${stopped.message}`.slice(0, 200));
     throw stopped;
   }
 
   onStatus('Working out the map…');
+  trace('working out the map');
   for (let waited = 0; solving && waited < 100; waited++) await sleep(50);
   let { made, read } = await work(Math.max(2, Math.ceil(follower.pictures / 1500))).catch((err) => {
     troubles.push([Math.round(seconds * 10) / 10, String(err?.stack ?? err).slice(0, 400)]);
@@ -695,16 +760,24 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     }
   }
   Object.assign(notes, { read, fellBack, keptLive, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
-  if (!replay) send(notes).catch(() => {}); // for looking into afterwards; the scan does not wait on it
-  else console.debug('new scan', JSON.stringify({ read, solves, troubles, fellBack, keptLive, inPaint, plain, paintStopped }));
+  // What the phone saw, for looking into afterwards. It is by far the biggest thing the scan
+  // makes (tens of megabytes), so where there is a map, the map is saved first: the page is given
+  // `later` to call once that is done. (Until 19 Dec it was put together the moment the map was
+  // made, before the map was saved; a page restarted by the phone just then lost both.)
+  const hand = () => send(notes, name, handed).catch(() => {});
+  if (replay) console.debug('new scan', JSON.stringify({ read, solves, troubles, fellBack, keptLive, inPaint, plain, paintStopped }));
   // (How well the pictures keep time with the pattern is only a sign: where lights were read by
   // their blinking and placed, the pattern was plainly seen, whatever the sign says.)
-  if (!read || (!(read.fit > 0.3) && !(made?.seen >= Math.min(10, count / 2)))) {
-    throw new Error('The lights could not be seen blinking their pattern. Check they are on and in the picture, and that the room is not too bright, then scan again.');
+  const failed = !read || (!(read.fit > 0.3) && !(made?.seen >= Math.min(10, count / 2)))
+    ? 'The lights could not be seen blinking their pattern. Check they are on and in the picture, and that the room is not too bright, then scan again.'
+    : !made || made.seen < Math.min(10, count / 2)
+      ? `Only ${made?.seen ?? 0} of ${count} lights could be placed. Each light has to be seen from more than one side: walk further round, slowly, keeping the lights in the picture, and scan again.`
+      : null;
+  if (failed) {
+    if (!replay) hand();
+    throw new Error(failed);
   }
-  if (!made || made.seen < Math.min(10, count / 2)) {
-    throw new Error(`Only ${made?.seen ?? 0} of ${count} lights could be placed. Each light has to be seen from more than one side: walk further round, slowly, keeping the lights in the picture, and scan again.`);
-  }
+  trace('made the map');
   const layout = asLayout(made);
   const flat = flatten(layout.points, layout.sure, [0, 0]);
   const short = (v) => Math.round(v * 1e4) / 1e4;
@@ -713,17 +786,28 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     solved: { points: layout.points.map((p) => p.map(short)), sure: layout.sure, pictures: follower.pictures, seconds: Math.round(seconds) },
     seen: made.seen, seconds, pictures: follower.pictures,
     quick: fast && { ok: fast.ok, why: fast.why ?? null, rate: rate && Math.round(rate), hold },
+    later: replay ? null : hand,
   };
 }
 
-// Hands what the phone saw to the server. The pictures' dots are by far the most of it: they are
-// written out a picture at a time, so that the whole is never held as one piece of text.
-async function send(notes) {
+// Hands what the phone saw to the server, under `name`, once whatever was being handed over
+// before (`after`) is through. The pictures' dots are by far the most of it. They are written out
+// a picture at a time and put by in pieces of a megabyte or so, with a pause after each, so that
+// the page never holds the whole as text (80 MB and more from a long walk at 60 pictures a second).
+async function send(notes, name = `${Date.now()}.json`, after = null) {
+  await after;
   const { frames = [], ...rest } = notes;
   const parts = [JSON.stringify(rest).slice(0, -1), ',"frames":['];
-  frames.forEach((f, i) => {
-    parts.push(`${i ? ',' : ''}${JSON.stringify(f.slice(0, 6)).slice(0, -1)},[${Array.prototype.join.call(f[6], ',')}]]`);
-  });
-  parts.push(']}');
-  await fetch(`/api/recording/${Date.now()}.json`, { method: 'POST', body: new Blob(parts, { type: 'text/plain' }) });
+  let piece = [];
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    piece.push(`${i ? ',' : ''}${JSON.stringify(f.slice(0, 6)).slice(0, -1)},[${Array.prototype.join.call(f[6], ',')}]]`);
+    if (piece.length === 150) {
+      parts.push(new Blob(piece));
+      piece = [];
+      await sleep(0);
+    }
+  }
+  parts.push(new Blob(piece), ']}');
+  await fetch(`/api/recording/${name}`, { method: 'POST', body: new Blob(parts, { type: 'text/plain' }) });
 }
