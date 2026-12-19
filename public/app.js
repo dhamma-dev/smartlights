@@ -447,14 +447,14 @@ async function runPaint(motion) {
         state.preview = now.points;
         $('#progress').value = now.placed / state.count;
         // What to do next, said afresh whenever it changes.
-        const advice = now.still ? 'still' : now.quiet > 20 && now.placed > 0.6 * state.count ? 'quiet' : 'walk';
+        const advice = now.still ? 'still' : now.quiet > 12 && now.placed > 0.6 * state.count ? 'quiet' : 'walk';
         if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1]) {
           shownPlaced = [now.placed, advice];
           const todo = now.onTree ? 'still blinking blue on the tree' : 'not green on screen';
           say(`${now.placed} of ${state.count} lights placed. ` + {
             still: 'Some lights here have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
             quiet: `No new one for a while. If the ones ${todo} cannot be reached, tap Finish: they are put between their neighbours.`,
-            walk: `Go after the ones ${todo}, stepping sideways rather than turning on the spot; then tap Finish.`,
+            walk: `Go after the ones ${todo}: each takes a couple of seconds in clear view. When all in view are done, move on round; then tap Finish.`,
           }[advice]);
         }
         drawOverlay();

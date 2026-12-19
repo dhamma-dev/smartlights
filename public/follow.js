@@ -11,13 +11,14 @@
 // of red dots in each picture rises and falls with the pattern). A dot is not decoded bit by bit:
 // which lights there are is known, so its colours are held against what each of them was showing,
 // step by step, and it is the light that fits, if one fits clearly better than every other. That
-// reads a dot from little more than a second of it, and from a dot whose colour is sometimes
-// spoiled (see SPOILED). Where two dots cross in the picture, what is followed may be one light
+// reads a dot from the fewest steps that tell its light from every other (about three seconds
+// of it with the 'paired' pattern of the first walks, half that with 'even': see pattern.js), and
+// from a dot whose colour is sometimes spoiled (see SPOILED). Where two dots cross in the picture, what is followed may be one light
 // before and another after: such a dot is read round by round, and counts as a dot of each.
 //
 // Nothing here touches the page, so it runs the same in a worker or in Node.
 
-import { codeword } from './coded.js';
+import { makePattern } from './pattern.js';
 
 const GATE = 9; // pixels: how far from where it should be a dot may turn up
 const LOST = 14; // pictures a dot may go unseen before it is given up
@@ -35,31 +36,14 @@ const NEED = 5; // how much must speak for a light: ten steps' worth, a second a
 const CLEAR = 4; // and by how much it must beat the next light
 const PARTS = 8; // at most this many lights in the life of one dot
 
-export function createFollower({ width, height, focal, count, hold = 130 }) {
-  let used = 0;
-  for (let i = 0; i < count; i++) used |= codeword(i);
-  const bits = 32 - Math.clz32(used);
-  const steps = 2 + 2 * bits;
-  const codes = Array.from({ length: count }, (_, i) => codeword(i) & (bits === 32 ? -1 : (1 << bits) - 1));
+// code: which pattern the lights are blinking (pattern.js). The first walks were filmed with
+// 'paired', and a recording that does not say is one of those.
+export function createFollower({ width, height, focal, count, hold = 130, code = 'paired' }) {
+  // What each light shows at each step of a round: +1 red, -1 blue.
+  const { steps, shows: patterns } = makePattern(count, code);
   // The share of the lights that is red at each step of a round.
   const redShare = new Float64Array(steps);
-  redShare[0] = 1;
-  for (let b = 0; b < bits; b++) {
-    const ones = codes.reduce((n, c) => n + ((c >> b) & 1), 0) / count;
-    redShare[2 + 2 * b] = ones;
-    redShare[3 + 2 * b] = 1 - ones;
-  }
-  // What each light shows at each step of a round: +1 red, -1 blue.
-  const patterns = codes.map((code) => {
-    const p = new Int8Array(steps);
-    p[0] = 1;
-    p[1] = -1;
-    for (let b = 0; b < bits; b++) {
-      p[2 + 2 * b] = (code >> b) & 1 ? 1 : -1;
-      p[3 + 2 * b] = -p[2 + 2 * b];
-    }
-    return p;
-  });
+  for (let s = 0; s < steps; s++) redShare[s] = patterns.reduce((n, p) => n + (p[s] > 0), 0) / count;
   const cx = width / 2;
   const cy = height / 2;
 
@@ -133,7 +117,7 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
     }
     for (let i = 0; i < d.length; i++) {
       if (taken[i] || d[i][2] < START) continue;
-      const tr = { id: tracks.length, obs: [[j, d[i][0], d[i][1], d[i][3], d[i][2]]], p: [d[i][0], d[i][1]], v: [0, 0], last: j, light: null, parts: null, settled: false };
+      const tr = { id: tracks.length, obs: [[j, d[i][0], d[i][1], d[i][3], d[i][2]]], p: [d[i][0], d[i][1]], v: [0, 0], last: j, light: null, parts: null, settled: false, kept: null };
       tracks.push(tr);
       live.push(tr);
     }
@@ -329,22 +313,37 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
     const sizeOf = new Map();
     for (const tr of tracks) {
       if (!tr.parts || !clock) continue;
+      // Which of a dot's sightings count is worked out once for a dot that is over and done with
+      // (nothing about it changes any more, unless the clock is set anew or it is read again):
+      // this is asked for at every working-out of the map, many times in a walk.
+      let kept = tr.kept;
+      if (!kept || kept.lag !== clock.lag || kept.parts !== tr.parts) {
+        const oks = tr.parts.map((part) => blinking(tr, part));
+        const sizes = oks.map((ok) => {
+          const of = tr.obs.filter((o, n) => ok[n]).map((o) => o[4]).sort((a, b) => a - b);
+          return of[of.length >> 1];
+        });
+        kept = { lag: clock.lag, parts: tr.parts, oks, sizes };
+        tr.kept = tr.settled ? kept : null;
+      }
       tr.parts.forEach((part, nth) => {
         const id = tr.id * PARTS + nth; // a dot that was two lights is two dots
-        const ok = blinking(tr, part);
+        const ok = kept.oks[nth];
         let any = false;
-        tr.obs.forEach(([j, x, y], n) => {
+        for (let n = 0; n < tr.obs.length; n++) {
+          if (!ok[n]) continue;
+          const [j, x, y] = tr.obs[n];
           const k = index.get(j);
-          if (k === undefined || !ok[n]) return;
-          const v = [(x - cx) / focal, (y - cy) / focal, 1];
-          const len = Math.hypot(...v);
-          list.push([k, id, v[0] / len, v[1] / len, v[2] / len]);
+          if (k === undefined) continue;
+          const v0 = (x - cx) / focal;
+          const v1 = (y - cy) / focal;
+          const len = Math.hypot(v0, v1, 1);
+          list.push([k, id, v0 / len, v1 / len, 1 / len]);
           any = true;
-        });
+        }
         if (!any) return;
         lightOf.set(id, part.light);
-        const sizes = tr.obs.filter((o, n) => ok[n]).map((o) => o[4]).sort((a, b) => a - b);
-        sizeOf.set(id, sizes[sizes.length >> 1]);
+        sizeOf.set(id, kept.sizes[nth]);
       });
     }
     return { sightings: list, turning, lightOf, sizeOf, pictures };
@@ -380,6 +379,14 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
     },
     get followed() {
       return tracks.length;
+    },
+    // For looking into a walk afterwards (the tools that go through recordings): every dot
+    // followed, and the pattern's clock as last set.
+    get tracks() {
+      return tracks;
+    },
+    get clock() {
+      return clock;
     },
   };
 }
