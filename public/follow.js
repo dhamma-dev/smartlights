@@ -350,8 +350,31 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
     return { sightings: list, turning, lightOf, sizeOf, pictures };
   }
 
+  // How well the followed dots have kept to their lights' codes in the pictures from `from` on:
+  // [the light's colour, the other colour, no colour] for the lights `which` picks out, and for
+  // the rest; `upTo` is where the next look should begin (the pictures the pattern's clock has
+  // not reached yet are left for then). (The scan changes how some lights look on the tree, and
+  // has to know that the camera still reads them.)
+  function keeping(which, from) {
+    if (!clock) return null;
+    const upTo = clock.step.length;
+    const tally = { picked: [0, 0, 0], rest: [0, 0, 0], upTo };
+    for (const tr of live) {
+      if (tr.light === null) continue;
+      const t = which(tr.light) ? tally.picked : tally.rest;
+      for (let n = tr.obs.length - 1; n >= 0 && tr.obs[n][0] >= from; n--) {
+        const [j, , , sign] = tr.obs[n];
+        if (j >= upTo) continue;
+        const k = clock.step[j];
+        if (k < 0 || !(clock.through[j] > 0.12 && clock.through[j] < 0.95)) continue;
+        t[!sign ? 2 : sign === shown(tr.light, k) ? 0 : 1]++;
+      }
+    }
+    return tally;
+  }
+
   return {
-    step, picture, read, sightings,
+    step, picture, read, sightings, keeping,
     get pictures() {
       return times.length;
     },

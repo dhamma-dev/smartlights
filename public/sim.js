@@ -138,6 +138,17 @@ window.simCamera = {
   only: setCameraOnly,
   walk: setWalking,
   get: () => ({ pos: camera.position.toArray(), target: controls.target.toArray() }),
+  // What a phone's motion readings would say of this camera, for the new scan: the nine numbers
+  // (row by row) that take the camera's own frame (x right, y down, z forward) to the room's,
+  // with z up. And its focal length, as a share of the picture's height.
+  turning() {
+    camera.updateMatrixWorld();
+    const e = camera.matrixWorld.elements; // its columns are the camera's right, up and backward in the room (y up)
+    const axis = (c, sign) => [sign * e[4 * c], -sign * e[4 * c + 2], sign * e[4 * c + 1]];
+    const [X, Y, Z] = [axis(0, 1), axis(1, -1), axis(2, -1)];
+    return [X[0], Y[0], Z[0], X[1], Y[1], Z[1], X[2], Y[2], Z[2]];
+  },
+  focal: () => 0.5 / Math.tan((camera.fov * Math.PI) / 360),
   set(pose) {
     camera.position.fromArray(pose.pos);
     controls.target.fromArray(pose.target);
