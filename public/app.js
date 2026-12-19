@@ -460,14 +460,14 @@ async function runPaint(motion) {
         $('#progress').value = now.placed / state.count;
         // What to do next, said afresh whenever it changes.
         const advice = now.still ? 'still' : now.quiet > 12 && now.placed > 0.6 * state.count ? 'quiet' : 'walk';
-        if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1]) {
-          shownPlaced = [now.placed, advice];
+        if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1] || now.slow !== shownPlaced[2]) {
+          shownPlaced = [now.placed, advice, now.slow];
           const todo = now.onTree ? 'still blinking blue on the tree' : 'not green on screen';
           say(`${now.placed} of ${state.count} lights placed. ` + {
             still: 'Some lights here have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
             quiet: `No new one for a while. If the ones ${todo} cannot be reached, tap Finish: they are put between their neighbours.`,
             walk: `Go after the ones ${todo}: each takes ${now.quick ? 'a second or so' : 'a couple of seconds'} in clear view. When all in view are done, move on round; then tap Finish.`,
-          }[advice]);
+          }[advice] + (now.slow ? ` (Faster is not in use: ${now.slow}.)` : ''));
         }
         drawOverlay();
       },
@@ -511,7 +511,7 @@ async function runPaint(motion) {
     say(leftMidRun ? 'The phone went to sleep or the page was left, so the scan was stopped. Start it again.' : err.message);
     sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
   } finally {
-    shownPlaced = [-1, ''];
+    shownPlaced = [-1, '', null];
     state.busy = false;
     simCamera()?.only?.(false);
     simCamera()?.walk?.(false);
@@ -522,7 +522,7 @@ async function runPaint(motion) {
     if (!REPLAY) await restartCamera();
   }
 }
-let shownPlaced = [-1, '']; // the count and the advice last said during a new scan
+let shownPlaced = [-1, '', null]; // the count, the advice and the word on Faster last said during a new scan
 
 // ---- viewpoints ----
 

@@ -207,12 +207,16 @@ function meeting(rays) {
 // it blinked. count: how many lights there are. sizeOf (optional): Map from each point to how big
 // its dot usually was. strays: false leaves out the dots that got no place of their own in the
 // solve (they are otherwise taken for the point of their light they lie on, or placed from what
-// little the camera moved).
+// little the camera moved). begin (optional): `stands` as an earlier weaving of the same walk
+// returned it: dots that one had gathered into a single point stay gathered. A weaving from
+// nothing solves, gathers and solves again, four times over, and late in a long walk each solve
+// is most of a second; one that carries on can do with a single solve (`passes: 0`), the
+// gathering having been done the times before.
 // Returns { lights: [{ at, seen, how }] (how: 'seen' or 'guessed'; at is null if nothing at all
-//   is known), cameras: Map picture -> [x, y, z], seen, parts, joined, wire, angle } or null.
+//   is known), cameras: Map picture -> [x, y, z], seen, parts, joined, wire, angle, stands } or null.
 // The frame is the world's that the turning was given in; the size is set by the lights being,
 // on average, about one unit from the camera.
-export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, strays = true, ...options } = {}) {
+export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, strays = true, begin = null, ...options } = {}) {
   let stands = new Map(); // dot -> the dot that stands for its group
   const solve = () => {
     const parts = placeParts(sightings.map((s) => [s[0], stands.get(s[1]) ?? s[1], s[2], s[3], s[4]]), turning, options);
@@ -221,6 +225,11 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   // Every dot's lines of sight from the pictures whose camera spot is known: [[spot, direction]].
   const ofDot = new Map();
   sightings.forEach((s, n) => (ofDot.get(s[1]) || ofDot.set(s[1], []).get(s[1])).push(n));
+  if (begin) {
+    // Only what still holds: both dots are here, and both still blink the one light's code.
+    for (const [id, to] of begin) if (id !== to && ofDot.has(id) && ofDot.has(to) && lightOf.get(id) === lightOf.get(to)) stands.set(id, to);
+    for (const [id, to] of [...stands]) if (stands.has(to)) stands.delete(id);
+  }
   const raysOf = (id, cameras) => ofDot.get(id).flatMap((n) => {
     const [k, , x, y, z] = sightings[n];
     const R = turning[k];
@@ -252,12 +261,12 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   };
   let frame = null;
   let groups = null;
+  let onward = stands; // `stands` with what the last solve showed gathered in: what a later weaving begins from
   for (let pass = 0; pass <= passes; pass++) {
     frame = solve();
     if (!frame) return null;
     const made = gather(frame.points, near);
     groups = made.groups;
-    if (pass === passes) break;
     let changed = 0;
     const next = new Map(stands);
     for (const [id, to] of stands) if (made.lead.has(to) && made.lead.get(to) !== to) next.set(id, made.lead.get(to)), changed++;
@@ -266,8 +275,9 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
       const g = lyingOn(loose, groups);
       if (g) next.set(loose.id, g.id), changed++;
     }
+    onward = next;
+    if (pass === passes || !changed) break;
     stands = next;
-    if (!changed) break;
   }
   // What is still without a place: placed from the little the camera moved, if it moved enough
   // to tell how far off the dot is at all. Such a point counts for less than one seen properly.
@@ -313,11 +323,13 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     joined: parts.length - frame.left.length,
     wire,
     angle: parts[0].angle,
+    stands: onward,
   };
 }
 
 // The same, to and from plain lists, as a worker needs: job is { sightings, turning, lightOf:
-// [[dot, light]], sizeOf: [[dot, size]], count }; the cameras come back as [[picture, [x, y, z]]].
+// [[dot, light]], sizeOf: [[dot, size]], count, begin: [[dot, dot]] or null }; the cameras come
+// back as [[picture, [x, y, z]]], and `stands` as a list likewise.
 // This never throws: a walk in progress must not be lost to a fault in here. Should the weaving
 // fail, it is done again without the dots that got no place of their own (the newest and least
 // tried part), and what went wrong comes back as `trouble`; if that fails too, { trouble } alone.
@@ -327,7 +339,9 @@ export function weavePlain(job) {
   let made = null;
   let trouble = null;
   try {
-    made = run();
+    // (Carrying on from the last working-out of this walk: one solve, and no second go at it
+    // without the few cameras that got no spot. See `begin` above.)
+    made = run(job.begin ? { begin: new Map(job.begin), passes: 0, again: 0 } : undefined);
   } catch (err) {
     trouble = said(err);
     try {
@@ -337,7 +351,7 @@ export function weavePlain(job) {
     }
   }
   if (!made) return trouble ? { trouble } : null;
-  return { lights: made.lights, cameras: [...made.cameras], seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle, ...(trouble ? { trouble } : {}) };
+  return { lights: made.lights, cameras: [...made.cameras], seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle, stands: [...made.stands], ...(trouble ? { trouble } : {}) };
 }
 
 // The map as the rest of the app keeps one: x to the right, y up and z towards where the walk
