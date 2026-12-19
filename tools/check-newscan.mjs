@@ -10,7 +10,11 @@
 //     a swap, say), with a second dot of the same light after it;
 //   - two seconds in which the phone's turning is given wrongly, and two more in which only one
 //     light is seen in each picture: nothing fixes the camera's spot in those pictures, and it
-//     must be left out, not put somewhere absurd.
+//     must be left out, not put somewhere absurd;
+//   - a sunny afternoon and a walker in a hurry: the tree looked at from six spots for a few
+//     seconds each, the camera swung away in between, and round every bulb four glints of the
+//     sun that take its colour and slide as the camera moves, so that most coloured dots are no
+//     fixed thing at all.
 //
 // All of it is gone through with each of the two blink patterns (pattern.js): the one the lights
 // blink now, and the one the first walks were filmed with, whose recordings are still gone through.
@@ -50,6 +54,17 @@ const glints = lights.map((p, i) => (i % 4 === 1 ? [p[0] + 0.03, p[1] - 0.02, p[
 const GLASS = -0.7; // a window: the plane y = GLASS, behind the tree
 const mirrored = lights.map((p) => [p[0], 2 * GLASS - p[1], p[2]]);
 const strays = Array.from({ length: 8 }, (_, k) => [2.5 * Math.cos(k), -3, 0.4 + 0.2 * k]);
+// Glints of the sun on whatever is glossy near a bulb: each a few centimetres from it, and
+// sliding its own way, as far as the camera moves sideways. [where from the bulb, which way it slides]
+const part = (n) => ((Math.sin(n * 12.9898) * 43758.5453) % 1 + 1) % 1; // (not `random`, which the walks draw on)
+const sunGlints = lights.map((_, i) => [0, 1, 2, 3].map((g) => {
+  const n = 10 * i + 3 * g;
+  const out = [part(n) - 0.5, part(n + 1) - 0.5, part(n + 2) - 0.5];
+  const way = [part(n + 5) - 0.5, part(n + 6) - 0.5, part(n + 7) - 0.5];
+  const [ol, wl] = [Math.hypot(...out), Math.hypot(...way)];
+  return [out.map((v) => (v / ol) * (0.02 + 0.02 * part(n + 4))), way.map((v) => v / wl)];
+}));
+const SLIDE = 1;
 
 function colourAt(i, time, sentAt) {
   let k = -1;
@@ -60,7 +75,7 @@ function colourAt(i, time, sentAt) {
   return shows[i][k % STEPS] > 0 ? 120 : -120;
 }
 
-function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], drowned = [], shakenFrom = -1, shakenTo = -1 }) {
+function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], drowned = [], shakenFrom = -1, shakenTo = -1, looks = 0, sunny = false }) {
   const partner = new Map(drowned.flatMap(([a, b]) => [[a, b], [b, a]]));
   const stood = Math.max(0, stillTo - stillFrom);
   seed = 7;
@@ -78,8 +93,20 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stil
     // standing in one spot and swaying a few centimetres from side to side.
     const standing = t >= stillFrom && t < stillTo;
     const walked = t < stillFrom ? t : standing ? stillFrom : t - stood;
-    const a = ((-100 + (200 * walked) / (seconds - stood)) * Math.PI) / 180;
-    const sway = standing ? 0.035 * Math.sin((2 * Math.PI * (t - stillFrom)) / 4) : 0;
+    let a = ((-100 + (200 * walked) / (seconds - stood)) * Math.PI) / 180;
+    let sway = standing ? 0.035 * Math.sin((2 * Math.PI * (t - stillFrom)) / 4) : 0;
+    let away = false; // the camera swung away, on the way from one spot to the next
+    if (looks) {
+      // From `looks` spots instead, a few seconds at each, moving a hand's breadth from side to
+      // side there; the last second and a half of each is the way to the next.
+      const each = seconds / looks;
+      const look = Math.min(looks - 1, Math.floor(t / each));
+      const into = t - look * each;
+      const spot = (j) => ((-100 + (200 * (j + 0.5)) / looks) * Math.PI) / 180;
+      away = into >= each - 1.5 && look < looks - 1;
+      a = spot(look) + (away ? ((into - (each - 1.5)) / 1.5) * (spot(look + 1) - spot(look)) : 0);
+      sway = away ? 0 : 0.06 * Math.sin((2 * Math.PI * into) / 5);
+    }
     const C = [1.15 * Math.sin(a) + sway * Math.cos(a), 1.15 * Math.cos(a) - sway * Math.sin(a), 0.8 + 0.1 * Math.sin(walked * 0.7)];
     const aim = [0.05 * Math.sin(t), 0, 0.72 + 0.05 * Math.cos(t * 1.3)];
     const f = aim.map((v, c) => v - C[c]);
@@ -98,7 +125,7 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stil
       const y = (FOCAL * (v[0] * down[0] + v[1] * down[1] + v[2] * down[2])) / z + H / 2 + noise(0.6);
       if (x > 4 && x < W - 4 && y > 4 && y < H - 4) dots.push([x, y, size, colour, colour ? 0.9 : 0.05]);
     };
-    if (!(t >= blindFrom && t < blindTo)) {
+    if (!(t >= blindFrom && t < blindTo) && !away) {
       lights.forEach((p, i) => {
         if (onlyThen.includes(i) && !standing) return;
         let colour = colourAt(i, time, sentAt);
@@ -110,6 +137,7 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stil
         }
         if (random() > 0.04) see(p, colour); // now and then a bulb is missed
         if (glints[i]) see(glints[i], colour, 9);
+        if (sunny) for (const [out, way] of sunGlints[i]) see(p.map((v, c) => v + out[c] + SLIDE * sway * way[c]), colour, 9);
         see(mirrored[i], colour, 12);
       });
       strays.forEach((p) => see(p, 0, 30));
@@ -175,7 +203,7 @@ HOLD = hold;
 ({ steps: STEPS, shows } = makePattern(COUNT, CODE));
 const unlike = unlikePairs();
 console.log(`the "${CODE}" pattern, ${STEPS} steps a round, ${RATE} pictures a second, steps of ${HOLD} ms:`);
-for (const [label, options, least] of [
+for (const [label, options, least, allow = {}] of [
   // (A light or two may come out on its glint, 4 cm from the bulb, where the bulb's own dot was
   // swapped with others too often to be read: hence "worst under 5".)
   ['one walk half-way round', {}, 57],
@@ -184,6 +212,10 @@ for (const [label, options, least] of [
   ['the same, with four pairs of bulbs where red beside blue films blue', { drowned: unlike }, 59],
   ['standing still again, with a dot among those seen only then that fits no one place', { seconds: 50, stillFrom: 18, stillTo: 28, onlyThen: [8, 9, 23, 24, 40, 41], misfit: { light: 23, from: 18, to: 28 } }, 59],
   ['one walk, with two seconds of the phone\'s turning given wrongly, and two with one light to a picture', { shakenFrom: 21, shakenTo: 23, thin: { from: 30, to: 32 } }, 57],
+  // (With the glints left in the solve, as they were until they were looked for, the lights
+  // come out some 0.17 cm off here: so less is allowed than elsewhere. One picture's camera
+  // spot may be further out: most of what that picture shows of each light is its glints.)
+  ['six short looks with the camera swung away between them, and four sliding glints of the sun to every bulb', { seconds: 48, looks: 6, sunny: true }, 57, { typical: 0.12, spot: 2 }],
 ]) {
   const { follower, cameras } = walk(options);
   const read = follower.read();
@@ -244,7 +276,7 @@ for (const [label, options, least] of [
   const spotOff = spot ? 100 * Math.hypot(...to(spot.at).map((v, j) => v - cameras[job.pictures[k]][j])) : Infinity;
   // No camera may be put somewhere absurd: lines of sight are afterwards drawn from them.
   const worstCam = cams[cams.length - 1];
-  const ok = read.fit > 0.9 && read.lights >= least && placed.length >= least && typical < 0.3 && worst < 5 && cams[cams.length >> 1] < 0.5 && worstCam < 25 && spotOff < 1 && layout.points.length === COUNT && made.joined === made.parts;
+  const ok = read.fit > 0.9 && read.lights >= least && placed.length >= least && typical < (allow.typical ?? 0.3) && worst < 5 && cams[cams.length >> 1] < 0.5 && worstCam < 25 && spotOff < (allow.spot ?? 1) && layout.points.length === COUNT && made.joined === made.parts;
   if (!ok) failed = true;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: codes read for ${read.lights} of ${COUNT} lights (clock fit ${read.fit.toFixed(2)}, ${read.lag} ms), ${placed.length} placed in ${made.parts} part(s), ` +
     `typically ${typical.toFixed(2)} cm off, worst ${worst.toFixed(1)}; camera typically ${cams[cams.length >> 1].toFixed(2)} cm off (worst ${worstCam.toFixed(1)}), one picture's spot ${spotOff.toFixed(2)}; ${job.sightings.length} sightings, ${ms} ms`);
