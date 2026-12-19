@@ -3,7 +3,7 @@
 
 import { calibrate } from './calibrate.js';
 import { scan } from './scan.js';
-import { askMotion, newScan } from './newscan.js';
+import { askMotion, newScan, scanMark } from './newscan.js';
 import { reconstruct } from './space.js';
 import { compare } from './compare.js';
 import { createEngine, PALETTES, buildPalette, brushStops, mixPalettes } from './fx-core.js';
@@ -25,6 +25,8 @@ const video = $('#video');
 
 // "Faster", for the new scan: the camera at 60 pictures a second and the lights blinking half as
 // fast again. A choice, since quick flashing troubles some people; remembered on this phone.
+// Said until the next scan begins, if the page was closed or restarted under the scan before.
+let cutShort = '';
 let quick = localStorage.getItem('quick') === '1';
 // Whether the camera in use can take 60 pictures a second (the simulator's always can).
 const canQuick = () => LAB || video.srcObject?.getVideoTracks?.()[0]?.getCapabilities?.().frameRate?.max >= 50;
@@ -204,7 +206,7 @@ function refresh() {
   $('#stage-msg').hidden = !!video.srcObject || !!state.points;
   if (state.points) {
     const hidden = state.points.filter((p) => !p.seen).length;
-    $('#draw-status').textContent =
+    $('#draw-status').textContent = (cutShort ? `${cutShort} ` : '') +
       `${state.points.length} lights mapped` + (hidden ? `, ${hidden} hidden from the camera and estimated` : '');
   }
   drawOverlay();
@@ -427,6 +429,7 @@ async function runCalibration(walk = false) {
 // never takes the place of another.
 // With REPLAY the walk is not made but gone through again from what a phone recorded.
 async function runPaint(motion) {
+  cutShort = '';
   abort = new AbortController();
   state.busy = true;
   state.scanning = true;
@@ -475,8 +478,10 @@ async function runPaint(motion) {
     let number = wholeMaps().length + 1;
     while (state.views.some((v) => v.name === `Scan ${number}`)) number++;
     const view = { name: `Scan ${number}`, count: made.count, aspect: made.aspect, points: made.points, solved: made.solved };
+    scanMark.stage('saving the map');
     const res = await fetch('/api/views', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(view) });
-    view.id = (await res.json()).id;
+    view.id = res.ok ? (await res.json()).id : null;
+    if (!view.id) throw new Error(`The scan placed ${made.seen} of ${made.count} lights, but the map could not be saved (the server answered ${res.status}). Scan again.`);
     drawings.delete(view.id);
     await loadViews();
     const others = mapsNow().length > 1;
@@ -498,6 +503,9 @@ async function runPaint(motion) {
       state.preview = [];
       drawOverlay();
       await sendFrame(outcome).catch(() => {});
+      // The map is saved and in use: now what the phone saw can be handed over, big as it is.
+      scanMark.clear();
+      made.later?.();
       // (Finish or Cancel, tapped again, ends the wait.)
       await new Promise((done) => {
         setTimeout(done, 6000);
@@ -511,6 +519,7 @@ async function runPaint(motion) {
     say(leftMidRun ? 'The phone went to sleep or the page was left, so the scan was stopped. Start it again.' : err.message);
     sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
   } finally {
+    scanMark.clear();
     shownPlaced = [-1, '', null];
     state.busy = false;
     simCamera()?.only?.(false);
@@ -1419,6 +1428,21 @@ if (state.views.length) {
   say('Using a saved viewpoint. Calibrate again if the lights have moved, or from a new spot to add another.');
   if (lastEffect && state.effect === 'none') setEffect(lastEffect, { cut: true });
   setTab(lastEffect === 'morph' ? 'morph' : 'draw');
+}
+// A scan that was under way when the page was last closed or restarted (a phone may restart a
+// page that asks too much of it) left no map, and the page comes back looking much as it does
+// after one: say so, and hand the server a note of it.
+const left = REPLAY ? null : scanMark.read();
+if (left) {
+  const when = {
+    walking: `${Math.round(left.seconds)} seconds into the walk, with ${left.placed} lights placed`,
+    'working out the map': `after a walk of ${Math.round(left.seconds)} seconds, while the map was being worked out`,
+  }[left.stage] ?? `after a walk of ${Math.round(left.seconds)} seconds, as the map was being saved`;
+  cutShort = `The last scan was cut short: the page was closed or restarted ${when}. ` +
+    (/^(walking|working out the map)$/.test(left.stage) ? 'No map came of it.' : 'Look under Map for whether its map was saved.') +
+    (left.quick ? ' Faster was on: if this happens again, scan without it.' : '');
+  say(cutShort);
+  fetch(`/api/recording/${Date.now()}.json`, { method: 'POST', body: JSON.stringify({ kind: 'new scan cut short', ...left, found: Date.now(), agent: navigator.userAgent }) }).catch(() => {});
 }
 refresh();
 requestAnimationFrame(loop);
