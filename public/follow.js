@@ -8,7 +8,12 @@
 //
 // The codes are read against the clock of the pattern itself: when each step was sent is known,
 // and how long the lights and the camera take to show it is found from the pictures (the share
-// of red dots in each picture rises and falls with the pattern).
+// of red dots in each picture rises and falls with the pattern). A dot is not decoded bit by bit:
+// which lights there are is known, so its colours are held against what each of them was showing,
+// step by step, and it is the light that fits, if one fits clearly better than every other. That
+// reads a dot from little more than a second of it, and from a dot whose colour is sometimes
+// spoiled (see SPOILED). Where two dots cross in the picture, what is followed may be one light
+// before and another after: such a dot is read round by round, and counts as a dot of each.
 //
 // Nothing here touches the page, so it runs the same in a worker or in Node.
 
@@ -18,7 +23,17 @@ const GATE = 9; // pixels: how far from where it should be a dot may turn up
 const LOST = 14; // pictures a dot may go unseen before it is given up
 const START = 5; // pixels of white a dot needs to be taken up
 const LEAST = 3; // and to be followed
-const READ_AFTER = 1500; // milliseconds a dot must have been followed before its code is read
+const READ_AFTER = 1000; // milliseconds a dot must have been followed before its code is read
+// How much one step of a dot speaks for a light, as the gain in likelihood over a dot that is red
+// or blue at random. Blue films stronger than red, so with the camera close, a red bulb beside a
+// blue one is often seen blue (its neighbour's glow lies over its own): that is SPOILED, and it
+// costs a light little. Red seen while the light was showing blue next to never happens.
+const SAME = 0.5;
+const SPOILED = -1.2;
+const WRONG = -3;
+const NEED = 5; // how much must speak for a light: ten steps' worth, a second and a bit
+const CLEAR = 4; // and by how much it must beat the next light
+const PARTS = 8; // at most this many lights in the life of one dot
 
 export function createFollower({ width, height, focal, count, hold = 130 }) {
   let used = 0;
@@ -34,6 +49,17 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
     redShare[2 + 2 * b] = ones;
     redShare[3 + 2 * b] = 1 - ones;
   }
+  // What each light shows at each step of a round: +1 red, -1 blue.
+  const patterns = codes.map((code) => {
+    const p = new Int8Array(steps);
+    p[0] = 1;
+    p[1] = -1;
+    for (let b = 0; b < bits; b++) {
+      p[2 + 2 * b] = (code >> b) & 1 ? 1 : -1;
+      p[3 + 2 * b] = -p[2 + 2 * b];
+    }
+    return p;
+  });
   const cx = width / 2;
   const cy = height / 2;
 
@@ -41,7 +67,7 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
   const turns = []; // the camera's turning then (nine numbers), or null
   const shares = []; // the share of its coloured dots that were red, or NaN
   const sent = []; // [step counted from the start, when it was sent]
-  const tracks = []; // { id, obs: [picture, x, y, colour (+1 red, -1 blue, 0 neither), size], p, v, last, light }
+  const tracks = []; // { id, obs: [picture, x, y, colour (+1 red, -1 blue, 0 neither), size], p, v, last, light, parts }
   let live = [];
   let clock = null; // { lag, fit, step: Int32Array, through: Float32Array, upTo }
 
@@ -107,7 +133,7 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
     }
     for (let i = 0; i < d.length; i++) {
       if (taken[i] || d[i][2] < START) continue;
-      const tr = { id: tracks.length, obs: [[j, d[i][0], d[i][1], d[i][3], d[i][2]]], p: [d[i][0], d[i][1]], v: [0, 0], last: j, light: null, settled: false };
+      const tr = { id: tracks.length, obs: [[j, d[i][0], d[i][1], d[i][3], d[i][2]]], p: [d[i][0], d[i][1]], v: [0, 0], last: j, light: null, parts: null, settled: false };
       tracks.push(tr);
       live.push(tr);
     }
@@ -159,11 +185,7 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
   }
 
   // What colour a light shows at a step: +1 red, -1 blue.
-  const shown = (light, k) => {
-    const s = k % steps;
-    if (s < 2) return s === 0 ? 1 : -1;
-    return ((codes[light] >> ((s - 2) >> 1)) & 1) === (s % 2 === 0 ? 1 : 0) ? 1 : -1;
-  };
+  const shown = (light, k) => patterns[light][k % steps];
   // What a followed dot showed at each step it was seen in: Map step -> 'R', 'B' or '?'.
   function statesOf(tr) {
     const { step: stepOf, through } = clock;
@@ -183,55 +205,61 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
     return states;
   }
 
-  // Reads the code of one followed dot against the clock: the light it is, or null.
-  function readOne(tr) {
-    const { step: stepOf } = clock;
-    const states = statesOf(tr);
-    const state = (k) => states.get(k) || '?';
-    const begun = tr.obs.find((o) => stepOf[o[0]] >= 0);
-    if (!begun) return null;
-    const from = stepOf[begun[0]];
-    const to = stepOf[tr.obs[tr.obs.length - 1][0]];
-    // Each bit is shown as a colour and then its opposite: red then blue for a one.
-    const one = new Float64Array(bits);
-    const zero = new Float64Array(bits);
-    let good = 0;
-    let bad = 0;
-    for (let base = Math.floor(from / steps) * steps; base <= to; base += steps) {
-      for (let b = 0; b < bits; b++) {
-        const k = base + 2 + 2 * b;
-        if (k + 1 < from || k > to) continue;
-        const pair = state(k) + state(k + 1);
-        const whole = from <= k && k + 1 <= to;
-        if (pair === 'RB') (one[b] += 2), good++;
-        else if (pair === 'BR') (zero[b] += 2), good++;
-        else if ((pair === '?B' || pair === 'R?') && whole) one[b] += 1;
-        else if ((pair === 'B?' || pair === '?R') && whole) zero[b] += 1;
-        else if (pair === 'BB' || pair === 'RR') bad++;
-      }
-    }
-    if (good + bad < 4 || bad > 0.25 * (good + bad)) return null; // not something that blinks a code
-    let known = 0;
-    let value = 0;
-    let mask = 0;
-    for (let b = 0; b < bits; b++) {
-      if (one[b] + zero[b] > 0) (known++, (mask |= 1 << b));
-      if (one[b] > zero[b]) value |= 1 << b;
-    }
-    // The nearest code among the bits known, and how far the next nearest is.
+  // Which light shows what was seen: red[s] and blue[s] are in how many rounds the dot was red,
+  // or blue, at step s of the round. Returns { light, wrong } (wrong: how often it was red while
+  // that light was showing blue), or null if no light fits clearly.
+  function match(red, blue) {
+    let told = 0;
+    for (let s = 0; s < steps; s++) told += red[s] + blue[s];
+    if (told * SAME < NEED) return null;
     let first = -1;
-    let d1 = 99;
-    let d2 = 99;
+    let best = -Infinity;
+    let next = -Infinity;
     for (let i = 0; i < count; i++) {
-      let x = (codes[i] ^ value) & mask;
-      let d = 0;
-      for (; x; x &= x - 1) d++;
-      if (d < d1) (d2 = d1), (d1 = d), (first = i);
-      else if (d < d2) d2 = d;
+      const p = patterns[i];
+      let score = 0;
+      for (let s = 0; s < steps; s++) score += p[s] > 0 ? SAME * red[s] + SPOILED * blue[s] : SAME * blue[s] + WRONG * red[s];
+      if (score > best) ((next = best), (best = score), (first = i));
+      else if (score > next) next = score;
     }
-    if (known === bits && d1 <= 1 && d2 >= 3) return first;
-    if (known >= 9 && d1 === 0 && d2 >= 2) return first;
-    return null;
+    if (!(best >= NEED && best - next >= CLEAR)) return null;
+    let wrong = 0;
+    for (let s = 0; s < steps; s++) if (patterns[first][s] < 0) wrong += red[s];
+    return { light: first, wrong, told };
+  }
+
+  // Which light a followed dot is: [{ light, from, to }], the steps through which it was each
+  // light (nearly always one light, throughout), or null.
+  function readOne(tr) {
+    const states = [...statesOf(tr)].filter((e) => e[1] !== '?').sort((a, b) => a[0] - b[0]);
+    if (!states.length) return null;
+    const tally = (from, to) => {
+      const red = new Float64Array(steps);
+      const blue = new Float64Array(steps);
+      for (const [k, state] of states) if (k >= from && k < to) (state === 'R' ? red : blue)[k % steps]++;
+      return match(red, blue);
+    };
+    const whole = tally(-Infinity, Infinity);
+    if (whole && whole.wrong <= Math.max(1, 0.03 * whole.told)) return [{ light: whole.light, from: -Infinity, to: Infinity }];
+    // Not one light throughout. Round by round, then, half a round at a time: each half is the
+    // light that the rounds beginning and ending with it agree on.
+    const first = states[0][0];
+    const last = states[states.length - 1][0];
+    const half = steps >> 1;
+    if (last - first < steps) return null;
+    const labels = [];
+    for (let a = first; a <= last; a += half) labels.push(tally(a, a + steps)?.light ?? null);
+    const parts = [];
+    labels.forEach((now, i) => {
+      const before = i ? labels[i - 1] : null;
+      const light = now === before ? now : now === null ? before : before === null ? now : null;
+      if (light === null) return;
+      const from = first + i * half;
+      const lately = parts[parts.length - 1];
+      if (lately && lately.light === light && lately.to === from) lately.to = from + half;
+      else parts.push({ light, from, to: from + half });
+    });
+    return parts.length ? parts.slice(0, PARTS) : null;
   }
 
   // Reads the codes of everything followed long enough. Returns how many dots have a light, how
@@ -248,11 +276,13 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
       if (all || !tr.settled) {
         const lasted = times[tr.obs[tr.obs.length - 1][0]] - times[tr.obs[0][0]];
         const over = now - tr.last > LOST;
-        if (lasted >= READ_AFTER) tr.light = readOne(tr);
-        else if (!over) continue;
+        if (lasted >= READ_AFTER) {
+          tr.parts = readOne(tr);
+          tr.light = tr.parts ? tr.parts[tr.parts.length - 1].light : null; // the light it is now
+        } else if (!over) continue;
         tr.settled = over;
       }
-      if (tr.light !== null) (dots++, lights.add(tr.light));
+      if (tr.parts) (dots++, tr.parts.forEach((part) => lights.add(part.light)));
     }
     known = { dots, lights: lights.size };
     return { ...known, fit: clock.fit, lag: clock.lag };
@@ -260,23 +290,23 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
 
   // Dots are sometimes swapped where two cross in the picture, and what is followed from then on
   // is another light. So a sighting counts only if, in the couple of seconds round it, the dot
-  // was blinking its light's code. Returns true or false for each of the dot's sightings.
+  // was blinking its light's code. Returns true or false for each of the dot's sightings, for
+  // one of the lights it was (a part, as readOne gives them).
   const AROUND = 8; // steps either side
-  function blinking(tr) {
+  function blinking(tr, { light, from, to }) {
     const { step: stepOf } = clock;
-    const verdict = new Map();
-    for (const [k, state] of statesOf(tr)) if (state !== '?') verdict.set(k, (state === 'R' ? 1 : -1) === shown(tr.light, k) ? 1 : -1);
+    const speaks = new Map();
+    for (const [k, state] of statesOf(tr)) {
+      if (state === '?') continue;
+      const wanted = shown(light, k);
+      speaks.set(k, (state === 'R' ? 1 : -1) === wanted ? SAME : wanted > 0 ? SPOILED : WRONG);
+    }
     return tr.obs.map(([j]) => {
       const k = stepOf[j];
-      if (k < 0) return false;
-      let good = 0;
-      let bad = 0;
-      for (let q = k - AROUND; q <= k + AROUND; q++) {
-        const v = verdict.get(q);
-        if (v > 0) good++;
-        else if (v < 0) bad++;
-      }
-      return good >= 3 && bad <= 0.2 * (good + bad);
+      if (k < 0 || k < from || k >= to) return false;
+      let score = 0;
+      for (let q = k - AROUND; q <= k + AROUND; q++) score += speaks.get(q) || 0;
+      return score >= 3 * SAME;
     });
   }
 
@@ -298,21 +328,24 @@ export function createFollower({ width, height, focal, count, hold = 130 }) {
     const lightOf = new Map();
     const sizeOf = new Map();
     for (const tr of tracks) {
-      if (tr.light === null || !clock) continue;
-      const ok = blinking(tr);
-      let any = false;
-      tr.obs.forEach(([j, x, y], n) => {
-        const k = index.get(j);
-        if (k === undefined || !ok[n]) return;
-        const v = [(x - cx) / focal, (y - cy) / focal, 1];
-        const len = Math.hypot(...v);
-        list.push([k, tr.id, v[0] / len, v[1] / len, v[2] / len]);
-        any = true;
+      if (!tr.parts || !clock) continue;
+      tr.parts.forEach((part, nth) => {
+        const id = tr.id * PARTS + nth; // a dot that was two lights is two dots
+        const ok = blinking(tr, part);
+        let any = false;
+        tr.obs.forEach(([j, x, y], n) => {
+          const k = index.get(j);
+          if (k === undefined || !ok[n]) return;
+          const v = [(x - cx) / focal, (y - cy) / focal, 1];
+          const len = Math.hypot(...v);
+          list.push([k, id, v[0] / len, v[1] / len, v[2] / len]);
+          any = true;
+        });
+        if (!any) return;
+        lightOf.set(id, part.light);
+        const sizes = tr.obs.filter((o, n) => ok[n]).map((o) => o[4]).sort((a, b) => a - b);
+        sizeOf.set(id, sizes[sizes.length >> 1]);
       });
-      if (!any) continue;
-      lightOf.set(tr.id, tr.light);
-      const sizes = tr.obs.filter((o, n) => ok[n]).map((o) => o[4]).sort((a, b) => a - b);
-      sizeOf.set(tr.id, sizes[sizes.length >> 1]);
     }
     return { sightings: list, turning, lightOf, sizeOf, pictures };
   }

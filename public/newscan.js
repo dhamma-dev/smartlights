@@ -26,6 +26,7 @@ const FOCAL = 0.674;
 const CAMERA_LAG = 30; // milliseconds the pictures run behind the motion readings (measured likewise)
 const SOLVE_EVERY = 2000; // milliseconds between workings-out of the map during the walk
 const READ_EVERY = 500; // and between readings of the codes of the dots being followed
+const STUCK = 150; // pictures (five seconds) a light may be followed, read and still not placed before the walker is told
 
 // Phones hand out motion readings only if asked during a tap, so this is called first thing in
 // the button's handler. Resolves to what was answered for turning and for movement.
@@ -227,6 +228,11 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   let readAt = 0;
   let solving = false;
   let solvedAt = performance.now();
+  const waited = new Map(); // light -> in how many pictures it has been followed, read, and not placed
+  let most = 0; // the most lights placed so far, and when that was reached
+  let mostAt = performance.now();
+  const solves = []; // [seconds into the walk, lights placed, milliseconds it took], for the notes
+  const began = performance.now();
 
   // Reads the codes and works the map out from one picture in every `every`.
   const work = async (every, all = true) => {
@@ -250,12 +256,15 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     }
     if (!solving && now - solvedAt > SOLVE_EVERY && follower.pictures > 90) {
       solving = true;
-      work(Math.max(8, Math.ceil(follower.pictures / 200)), false)
+      work(Math.max(4, Math.ceil(follower.pictures / 1000)), false)
         .then(({ made }) => {
           if (!made) return;
           map = made;
           stood = null; // each working-out has its own frame
           placed = new Set(made.lights.flatMap((l, i) => (l.how === 'seen' ? [i] : [])));
+          for (const i of placed) waited.delete(i);
+          if (placed.size > most) ((most = placed.size), (mostAt = performance.now()));
+          solves.push([Math.round((now - began) / 100) / 10, placed.size, Math.round(performance.now() - now)]);
         })
         .catch(() => {})
         .finally(() => {
@@ -288,14 +297,25 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
         if (x > 0 && x < 1 && y > 0 && y < 1) points.push({ x, y, seen: true, state: 'done' });
       }
     }
+    // A light is placed only once it has been seen from two spots some way apart. Someone who
+    // stands in one place and turns the phone gets lights that are read and stay amber: once a
+    // couple have been so for five seconds, the walker is told to step aside.
+    let stuck = 0;
     for (const d of live) {
+      if (d.light !== null && !is(d)) {
+        const n = (waited.get(d.light) || 0) + 1;
+        waited.set(d.light, n);
+        if (n > STUCK) stuck++;
+      }
       if (camera && is(d)) continue; // drawn already, where the map has it
       points.push({ x: d.x / W, y: d.y / H, seen: true, state: d.light === null ? 'new' : is(d) ? 'done' : 'more' });
     }
+    still = stuck >= 2;
     return points;
   };
-  const show = (points, seconds) => onProgress({ points, placed: placed.size, seconds, longest: LONGEST / 1000 });
-  const SAY = 'Walk slowly round the lights, as far round as you can get. They turn green as they are placed: go back over any that stay amber or bare, then tap Finish.';
+  let still = false;
+  const show = (points, seconds) => onProgress({ points, placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000 });
+  const SAY = 'Walk slowly round the lights, as far round as you can get, keeping them in the picture. A light turns green once it has been seen from two spots, so keep stepping sideways rather than turning on the spot.';
 
   const notes = {
     kind: 'new scan', agent: navigator.userAgent, count, bits, hold: HOLD, level: LEVEL, focal: FOCAL,
@@ -403,9 +423,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
 
   onStatus('Working out the map…');
   for (let waited = 0; solving && waited < 100; waited++) await sleep(50);
-  const { made, read } = await work(Math.max(4, Math.ceil(follower.pictures / 450))).catch(() => ({ made: null, read: null }));
+  const { made, read } = await work(Math.max(2, Math.ceil(follower.pictures / 1500))).catch(() => ({ made: null, read: null }));
   solver.close();
-  Object.assign(notes, { read, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
+  Object.assign(notes, { read, solves, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
   if (!replay) send(notes).catch(() => {}); // for looking into afterwards; the scan does not wait on it
   if (!read || !(read.fit > 0.3)) {
     throw new Error('The lights could not be seen blinking their pattern. Check they are on and in the picture, and that the room is not too bright, then scan again.');

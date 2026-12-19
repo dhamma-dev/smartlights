@@ -255,7 +255,14 @@ const stir = () => {
 //
 // For a copy running somewhere its log cannot be read from (a container on a NAS): which build it
 // is, whether it can save, whether https is up, and whether it can see the lights.
-const BUILD = process.env.BUILD || 'source';
+const BUILD = (() => {
+  // Written into a container image when it is built; a copy run from the source has none.
+  try {
+    return fs.readFileSync(path.join(ROOT, 'build.txt'), 'utf8').trim() || 'source';
+  } catch {
+    return process.env.BUILD || 'source';
+  }
+})();
 const secure = { on: false, why: 'not started yet' };
 function canSave() {
   try {

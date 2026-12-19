@@ -1,8 +1,11 @@
 // Checks the new scan from dots to map (follow.js, place.js, weave.js) on made-up lights: a cone
 // of lights blinking their codes, filmed on a walk half-way round, with the troubles of a real
 // room put in: glints beside some bulbs, the whole tree mirrored in a window behind it, white
-// dots that are no light at all, and (second case) a stretch in the middle of the walk where
-// the camera swings away and every dot is lost.
+// dots that are no light at all, and then, a case each:
+//   - a stretch in the middle of the walk where the camera swings away and every dot is lost;
+//   - the walker standing in one spot for a while, swaying a little, with some lights in view
+//     only then (so that there is next to nothing to tell how far off they are);
+//   - bulbs so close in the picture that a red one beside a blue one mostly films blue.
 //
 //   node tools/check-newscan.mjs
 
@@ -47,7 +50,9 @@ function colourAt(i, time, sentAt) {
   return red ? 120 : -120;
 }
 
-function walk({ seconds = 40, blindFrom = -1, blindTo = -1 }) {
+function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], drowned = [] }) {
+  const partner = new Map(drowned.flatMap(([a, b]) => [[a, b], [b, a]]));
+  const stood = Math.max(0, stillTo - stillFrom);
   seed = 7;
   const follower = createFollower({ width: W, height: H, focal: FOCAL, count: COUNT, hold: HOLD });
   const sentAt = [];
@@ -59,9 +64,13 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1 }) {
   for (let n = 0; n < seconds * 30; n++) {
     const time = 200 + (n * 1000) / 30;
     const t = time / 1000;
-    // Round the front of the tree, from one side of the window to the other.
-    const a = ((-100 + (200 * t) / seconds) * Math.PI) / 180;
-    const C = [1.15 * Math.sin(a), 1.15 * Math.cos(a), 0.8 + 0.1 * Math.sin(t * 0.7)];
+    // Round the front of the tree, from one side of the window to the other; for a while, perhaps,
+    // standing in one spot and swaying a few centimetres from side to side.
+    const standing = t >= stillFrom && t < stillTo;
+    const walked = t < stillFrom ? t : standing ? stillFrom : t - stood;
+    const a = ((-100 + (200 * walked) / (seconds - stood)) * Math.PI) / 180;
+    const sway = standing ? 0.035 * Math.sin((2 * Math.PI * (t - stillFrom)) / 4) : 0;
+    const C = [1.15 * Math.sin(a) + sway * Math.cos(a), 1.15 * Math.cos(a) - sway * Math.sin(a), 0.8 + 0.1 * Math.sin(walked * 0.7)];
     const aim = [0.05 * Math.sin(t), 0, 0.72 + 0.05 * Math.cos(t * 1.3)];
     const f = aim.map((v, c) => v - C[c]);
     const fl = Math.hypot(...f);
@@ -81,7 +90,14 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1 }) {
     };
     if (!(t >= blindFrom && t < blindTo)) {
       lights.forEach((p, i) => {
-        const colour = colourAt(i, time, sentAt);
+        if (onlyThen.includes(i) && !standing) return;
+        let colour = colourAt(i, time, sentAt);
+        // Blue films stronger than red: a red bulb with a blue one against it comes out blue for
+        // most of such steps, or of no colour, and only now and then red.
+        if (partner.has(i) && colour > 0 && colourAt(partner.get(i), time, sentAt) < 0) {
+          const chance = ((i * 7919 + Math.floor((time - SHOWN_AFTER) / HOLD) * 104729) % 1000) / 1000; // the same all through a step
+          colour = chance < 0.6 ? -120 : chance < 0.9 ? 0 : colour;
+        }
         if (random() > 0.04) see(p, colour); // now and then a bulb is missed
         if (glints[i]) see(glints[i], colour, 9);
         see(mirrored[i], colour, 12);
@@ -93,12 +109,29 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1 }) {
   return { follower, cameras };
 }
 
+// Pairs of lights whose codes differ in many bits: those are the ones that spoil each other most.
+const unlike = [];
+for (let a = 0; a < COUNT && unlike.length < 4; a++) {
+  if (unlike.flat().includes(a)) continue;
+  for (let b = a + 1; b < COUNT; b++) {
+    let x = (words[a] ^ words[b]) & ((1 << BITS) - 1);
+    let differ = 0;
+    for (; x; x &= x - 1) differ++;
+    if (differ >= 8 && !unlike.flat().includes(b)) {
+      unlike.push([a, b]);
+      break;
+    }
+  }
+}
+
 let failed = false;
 for (const [label, options, least] of [
   // (A light or two may come out on its glint, 4 cm from the bulb, where the bulb's own dot was
   // swapped with others too often to be read: hence "worst under 5".)
   ['one walk half-way round', {}, 57],
   ['the same, with three seconds in the middle when every dot is lost', { blindFrom: 19, blindTo: 22 }, 57],
+  ['the same, standing still for ten seconds, with six lights in view only then', { seconds: 50, stillFrom: 18, stillTo: 28, onlyThen: [8, 9, 23, 24, 40, 41] }, 59],
+  ['the same, with four pairs of bulbs where red beside blue films blue', { drowned: unlike }, 59],
 ]) {
   const { follower, cameras } = walk(options);
   const read = follower.read();
