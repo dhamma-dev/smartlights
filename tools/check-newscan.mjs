@@ -12,9 +12,12 @@
 //     light is seen in each picture: nothing fixes the camera's spot in those pictures, and it
 //     must be left out, not put somewhere absurd.
 //
+// All of it is gone through with each of the two blink patterns (pattern.js): the one the lights
+// blink now, and the one the first walks were filmed with, whose recordings are still gone through.
+//
 //   node tools/check-newscan.mjs
 
-import { codeword } from '../public/coded.js';
+import { makePattern } from '../public/pattern.js';
 import { createFollower } from '../public/follow.js';
 import { weave, asLayout } from '../public/weave.js';
 import { standing } from '../public/place.js';
@@ -29,9 +32,9 @@ const H = 1280;
 const FOCAL = 0.674 * H;
 const HOLD = 130;
 const SHOWN_AFTER = 80; // milliseconds from a step being sent to the camera showing it
-const words = Array.from({ length: COUNT }, (_, i) => codeword(i));
-const BITS = 32 - Math.clz32(words.reduce((a, w) => a | w, 0));
-const STEPS = 2 + 2 * BITS;
+let CODE = 'even';
+let STEPS = 0;
+let shows = [];
 
 // The lights: a spiral up a cone 1.5 m tall, neighbours about 10 cm apart. z is up.
 const lights = [];
@@ -50,16 +53,14 @@ function colourAt(i, time, sentAt) {
   let k = -1;
   for (let s = 0; s < sentAt.length && sentAt[s] + SHOWN_AFTER <= time; s++) k = s;
   if (k < 0) return 0;
-  const step = k % STEPS;
-  const red = step === 0 ? true : step === 1 ? false : ((words[i] >> ((step - 2) >> 1)) & 1) === (step % 2 === 0 ? 1 : 0);
-  return red ? 120 : -120;
+  return shows[i][k % STEPS] > 0 ? 120 : -120;
 }
 
 function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], drowned = [], shakenFrom = -1, shakenTo = -1 }) {
   const partner = new Map(drowned.flatMap(([a, b]) => [[a, b], [b, a]]));
   const stood = Math.max(0, stillTo - stillFrom);
   seed = 7;
-  const follower = createFollower({ width: W, height: H, focal: FOCAL, count: COUNT, hold: HOLD });
+  const follower = createFollower({ width: W, height: H, focal: FOCAL, count: COUNT, hold: HOLD, code: CODE });
   const sentAt = [];
   for (let k = 0; k * HOLD < seconds * 1000 + 500; k++) {
     sentAt.push(k * HOLD + noise(4));
@@ -143,22 +144,29 @@ function withMisfit(job, cameras, { light, from, to }) {
   return { ...job, sightings, lightOf: new Map([...job.lightOf, [ids[0], light], [ids[1], light]]), sizeOf: new Map([...job.sizeOf, [ids[0], 22], [ids[1], 22]]) };
 }
 
-// Pairs of lights whose codes differ in many bits: those are the ones that spoil each other most.
-const unlike = [];
-for (let a = 0; a < COUNT && unlike.length < 4; a++) {
-  if (unlike.flat().includes(a)) continue;
-  for (let b = a + 1; b < COUNT; b++) {
-    let x = (words[a] ^ words[b]) & ((1 << BITS) - 1);
-    let differ = 0;
-    for (; x; x &= x - 1) differ++;
-    if (differ >= 8 && !unlike.flat().includes(b)) {
-      unlike.push([a, b]);
-      break;
+// Pairs of lights whose patterns differ at many steps: those are the ones that spoil each other most.
+function unlikePairs() {
+  const unlike = [];
+  for (let a = 0; a < COUNT && unlike.length < 4; a++) {
+    if (unlike.flat().includes(a)) continue;
+    for (let b = a + 1; b < COUNT; b++) {
+      let differ = 0;
+      for (let s = 0; s < STEPS; s++) differ += shows[a][s] !== shows[b][s];
+      if (differ >= 0.55 * STEPS && !unlike.flat().includes(b)) {
+        unlike.push([a, b]);
+        break;
+      }
     }
   }
+  return unlike;
 }
 
 let failed = false;
+for (const code of ['even', 'paired']) {
+CODE = code;
+({ steps: STEPS, shows } = makePattern(COUNT, CODE));
+const unlike = unlikePairs();
+console.log(`the "${CODE}" pattern, ${STEPS} steps a round:`);
 for (const [label, options, least] of [
   // (A light or two may come out on its glint, 4 cm from the bulb, where the bulb's own dot was
   // swapped with others too often to be read: hence "worst under 5".)
@@ -232,5 +240,6 @@ for (const [label, options, least] of [
   if (!ok) failed = true;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: codes read for ${read.lights} of ${COUNT} lights (clock fit ${read.fit.toFixed(2)}, ${read.lag} ms), ${placed.length} placed in ${made.parts} part(s), ` +
     `typically ${typical.toFixed(2)} cm off, worst ${worst.toFixed(1)}; camera typically ${cams[cams.length >> 1].toFixed(2)} cm off (worst ${worstCam.toFixed(1)}), one picture's spot ${spotOff.toFixed(2)}; ${job.sightings.length} sightings, ${ms} ms`);
+}
 }
 process.exit(failed ? 1 : 0);

@@ -9,7 +9,8 @@
 // pattern was sent; no pictures) is also handed to the server, so that a scan that went badly can
 // be looked into afterwards.
 
-import { codeword, sleep } from './coded.js';
+import { sleep } from './coded.js';
+import { makePattern } from './pattern.js';
 import { createTurning } from './turning.js';
 import { createFollower } from './follow.js';
 import { standing } from './place.js';
@@ -25,9 +26,16 @@ const LEVEL = { red: 0.5, blue: 0.25 };
 // filming at 16:9, measured on that walk. Being a tenth out moves the lights by a millimetre.
 const FOCAL = 0.674;
 const CAMERA_LAG = 30; // milliseconds the pictures run behind the motion readings (measured likewise)
-const SOLVE_EVERY = 2000; // milliseconds between workings-out of the map during the walk
-const READ_EVERY = 500; // and between readings of the codes of the dots being followed
+// How soon a light changes colour on the tree once the camera has it is what sets the pace of the
+// walk, so the codes are read and the map worked out as often as the phone can spare: a working-out
+// begins this long after the last one ended (each takes a tenth of a second early in a walk, more
+// later), and the codes of the dots being followed are read this often.
+const SOLVE_EVERY = 700;
+const READ_EVERY = 250;
 const STUCK = 150; // pictures (five seconds) a light may be followed, read and still not placed before the walker is told
+// Which pattern the lights blink (pattern.js). ?paired in the page's address brings back the one
+// the first walks were made with, should the new one ever need comparing with it.
+const CODE = new URLSearchParams(globalThis.location?.search).has('paired') ? 'paired' : 'even';
 // Once a light is placed, its blue is shown as green on the tree itself (a little blue is kept in
 // it, which is what the camera reads): placed lights blink red and green, and whatever still
 // blinks blue is yet to be done. The red is left alone: on the real bulbs, green mixed into the red
@@ -83,16 +91,26 @@ function watchMotion(heard) {
 // lit by the bulb as readily as on the bulb.)
 // Returns [x, y, size, colour, strength] for each: x and y in pixels, colour the ring's average
 // red minus blue, strength the share of the ring that is coloured at all.
-export function createCoreFinder(W, H, { white = 185, biggest = 500, across = 70, most = 600 } = {}) {
+//
+// By day a picture holds a thousand or two white patches that are no bulb (sky between the
+// needles, things lit by the sun): the whole picture is gone through all the same, and if there
+// are more than `most`, the likeliest bulbs are kept: first the patches of a few pixels with a
+// strongly coloured ring, then the other patches of that size (a bulb changing colour has none
+// for a moment), the bigger first, then coloured specks. Colourless specks are no use to anyone
+// and are dropped. (The first daylight walk, 19 Dec, stopped at the first 600 patches from the
+// top instead, and so never looked at the lower half of most pictures.)
+export function createCoreFinder(W, H, { white = 185, biggest = 500, across = 70, most = 600, look = 8000 } = {}) {
   const mark = new Uint8Array(W * H); // 1: white, 2: white and already counted
   const stack = new Int32Array(W * H);
+  const seen = new Float32Array(look * 5);
+  const order = [[], [], []];
   return (px) => {
     const n = W * H;
     for (let i = 0, p = 0; i < n; i++, p += 4) {
       mark[i] = px[p] > white && px[p + 1] > white && px[p + 2] > white ? 1 : 0;
     }
-    const found = [];
-    for (let start = 0; start < n; start++) {
+    let found = 0;
+    for (let start = 0; start < n && found < look; start++) {
       if (mark[start] !== 1) continue;
       // Gather the patch this pixel belongs to.
       let top = 0;
@@ -139,31 +157,49 @@ export function createCoreFinder(W, H, { white = 185, biggest = 500, across = 70
         }
       }
       if (ring < 4) continue;
-      found.push([sx / size, sy / size, size, sum / ring, coloured / ring]);
-      if (found.length >= most) break;
+      const colour = sum / ring;
+      const strength = coloured / ring;
+      // (3 pixels of white is the least the follower takes up; 14 the least colour it reads.)
+      if (size < 3 && !(strength > 0.3)) continue;
+      const at = found++ * 5;
+      seen[at] = sx / size;
+      seen[at + 1] = sy / size;
+      seen[at + 2] = size;
+      seen[at + 3] = colour;
+      seen[at + 4] = strength;
     }
-    return found;
+    const dot = (k) => [seen[k * 5], seen[k * 5 + 1], seen[k * 5 + 2], seen[k * 5 + 3], seen[k * 5 + 4]];
+    const all = [];
+    if (found <= most) {
+      for (let k = 0; k < found; k++) all.push(dot(k));
+      return all;
+    }
+    for (const list of order) list.length = 0;
+    for (let k = 0; k < found; k++) order[seen[k * 5 + 2] < 3 ? 2 : seen[k * 5 + 4] > 0.3 ? 0 : 1].push(k);
+    for (const list of order) {
+      if (all.length + list.length > most) list.sort((p, q) => seen[q * 5 + 2] - seen[p * 5 + 2] || p - q);
+      for (const k of list) {
+        if (all.length >= most) break;
+        all.push(dot(k));
+      }
+    }
+    return all;
   };
 }
 
-// The pattern: all red, all blue, then every bit of each light's code as red-or-blue followed by
-// its opposite.
-function patternFor(count) {
-  const words = Array.from({ length: count }, (_, i) => codeword(i));
-  const bits = 32 - Math.clz32(words.reduce((all, w) => all | w, 0));
-  const paint = (isRed) => {
+// The pattern as it is sent: for each step of a round, every light's red or blue.
+function patternFor(count, code) {
+  const { steps, places, shows } = makePattern(count, code);
+  const frames = [];
+  for (let s = 0; s < steps; s++) {
     const buf = new Uint8Array(count * 3);
     for (let i = 0; i < count; i++) {
-      if (isRed(i)) buf[i * 3] = Math.round(255 * LEVEL.red);
+      if (shows[i][s] > 0) buf[i * 3] = Math.round(255 * LEVEL.red);
       else buf[i * 3 + 2] = Math.round(255 * LEVEL.blue);
     }
-    return buf;
-  };
-  const steps = [paint(() => true), paint(() => false)];
-  for (let bit = 0; bit < bits; bit++) {
-    steps.push(paint((i) => (words[i] >> bit) & 1), paint((i) => !((words[i] >> bit) & 1)));
+    frames.push(buf);
   }
-  return { bits, steps };
+  return { bits: places, steps: frames };
 }
 
 // What is known of the camera in use: its name, what it is set to, and what could be set.
@@ -234,8 +270,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const screenAngle = replay ? replay.screen?.angle || 0 : screen.orientation?.angle || 0;
   const turning = createTurning({ screenAngle, keep: replay ? Infinity : 4000 });
   const focal = lab ? lab.focal * H : FOCAL * Math.max(W, H);
-  const follower = createFollower({ width: W, height: H, focal, count, hold: HOLD });
-  const { bits, steps } = patternFor(count);
+  const code = replay ? replay.code || 'paired' : CODE;
+  const follower = createFollower({ width: W, height: H, focal, count, hold: replay?.hold || HOLD, code });
+  const { bits, steps } = patternFor(count, code);
   const solver = createSolver();
   let map = null; // the last working-out of the map
   let placed = new Set(); // the lights placed in it
@@ -259,9 +296,11 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   let checkedAt = 0;
 
   // Reads the codes and works the map out from one picture in every `every`.
-  const work = async (every, all = true) => {
+  const work = async (every, all = true, readied = null) => {
+    const began = performance.now();
     const read = follower.read(all);
     const job = follower.sightings(every);
+    readied?.(performance.now() - began);
     const answer = job.sightings.length ? await solver.solve({ sightings: job.sightings, turning: job.turning, lightOf: [...job.lightOf], sizeOf: [...job.sizeOf], count }) : null;
     if (answer?.trouble && troubles.length < 40) troubles.push([Math.round((performance.now() - began) / 100) / 10, answer.trouble]);
     return { made: answer?.lights ? answer : null, read };
@@ -278,9 +317,10 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
       follower.read(false);
       readAt = performance.now();
     }
-    if (!solving && now - solvedAt > SOLVE_EVERY && follower.pictures > 90) {
+    if (!solving && now - solvedAt > SOLVE_EVERY && follower.pictures > 60) {
       solving = true;
-      work(Math.max(4, Math.ceil(follower.pictures / 1000)), false)
+      let readied = 0; // milliseconds of the page's own time the working-out took (the rest is the worker's)
+      work(Math.max(4, Math.ceil(follower.pictures / 1000)), false, (ms) => (readied = ms))
         .then(({ made }) => {
           if (!made) return;
           map = made;
@@ -289,7 +329,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
           for (const i of placed) waited.delete(i);
           if (placed.size > most) ((most = placed.size), (mostAt = performance.now()));
           const seconds = Math.round((now - began) / 100) / 10;
-          solves.push([seconds, placed.size, Math.round(performance.now() - now)]);
+          solves.push([seconds, placed.size, Math.round(performance.now() - now), Math.round(readied)]);
           // How the camera has read the painted lights and the plain ones since the last look:
           // should the painted ones be read clearly worse, over the walk so far, the paint comes off.
           const kept = painting ? follower.keeping((i) => painted.has(i), checkedAt) : null;
@@ -358,7 +398,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   };
   let still = false;
   const show = (points, seconds) => onProgress({ points, placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, onTree: painting && !replay });
-  const SAY = 'Walk slowly round the lights, as far round as you can get, keeping them in the picture. On the tree, a light blinks red and green once it is placed, and red and blue until then: placing takes seeing it from two spots, so keep stepping sideways rather than turning on the spot.';
+  const SAY = 'Move steadily round the lights, as far round as you can get, keeping them in the picture. On the tree, a light blinks red and green once it is placed, a couple of seconds after the camera has a clear view of it, and red and blue until then. When everything in view is green, move on; keep stepping sideways rather than turning on the spot.';
   // A step of the pattern as it is sent: the placed lights with their blue shown as green.
   const [paintGreen, paintBlue] = PAINT ? [Math.round(255 * PAINT.green), Math.round(255 * PAINT.blue)] : [0, 0];
   const dressed = (step) => {
@@ -373,7 +413,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   };
 
   const notes = {
-    kind: 'new scan', agent: navigator.userAgent, count, bits, hold: HOLD, level: LEVEL, paint: PAINT, focal: FOCAL,
+    kind: 'new scan', agent: navigator.userAgent, count, code, steps: steps.length, bits, hold: HOLD, level: LEVEL, paint: PAINT, focal: FOCAL,
     picture: [W, H], screen: { angle: screenAngle, type: screen.orientation?.type ?? null, ratio: devicePixelRatio },
     motionAsked: asked, clock: { origin: performance.timeOrigin, wall: Date.now(), now: performance.now() },
   };
@@ -450,6 +490,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
       });
 
     let walking = true;
+    let allAt = null; // when the last light was placed, if every one is
     until.then(() => (walking = false));
     const started = performance.now();
     onStatus(SAY);
@@ -457,6 +498,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
       while (walking && performance.now() - started < LONGEST) {
         if (signal?.aborted) throw new Error('Scan cancelled');
         if (failure) throw failure;
+        // Every light placed: there is nothing left to walk for. (A second more, so that the
+        // last of them is seen to change on the tree.)
+        if (placed.size >= count && (allAt ??= performance.now()) && performance.now() - allAt > 1000) break;
         const { time, lights } = await picture();
         seconds = (performance.now() - started) / 1000;
         if (seconds > 1.5 && !turning.readings && !lab) {
@@ -491,6 +535,12 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   // last working-out during the walk is kept.
   const fellBack = !made && !!map;
   if (fellBack) made = map;
+  // Likewise should it place fewer lights than the map did as it stood when the walk ended (a
+  // part of the walk that the last working-out could not lay beside the rest, say): the lights
+  // were shown on the tree as placed, and placed they stay.
+  const liveSeen = map ? map.lights.filter((l) => l.how === 'seen').length : 0;
+  const keptLive = made && map && made !== map && made.seen < liveSeen - 1 ? [made.seen, liveSeen] : null;
+  if (keptLive) made = map;
   if (!read) {
     try {
       read = follower.read();
@@ -498,10 +548,12 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
       read = null;
     }
   }
-  Object.assign(notes, { read, fellBack, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
+  Object.assign(notes, { read, fellBack, keptLive, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
   if (!replay) send(notes).catch(() => {}); // for looking into afterwards; the scan does not wait on it
-  else console.debug('new scan', JSON.stringify({ solves, troubles, fellBack, inPaint, plain, paintStopped }));
-  if (!read || !(read.fit > 0.3)) {
+  else console.debug('new scan', JSON.stringify({ read, solves, troubles, fellBack, keptLive, inPaint, plain, paintStopped }));
+  // (How well the pictures keep time with the pattern is only a sign: where lights were read by
+  // their blinking and placed, the pattern was plainly seen, whatever the sign says.)
+  if (!read || (!(read.fit > 0.3) && !(made?.seen >= Math.min(10, count / 2)))) {
     throw new Error('The lights could not be seen blinking their pattern. Check they are on and in the picture, and that the room is not too bright, then scan again.');
   }
   if (!made || made.seen < Math.min(10, count / 2)) {
