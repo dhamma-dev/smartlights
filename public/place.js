@@ -119,7 +119,9 @@ export function place(sightings, turning, options) {
 // each other on paper, but badly: one glint among them and one side sits centimetres out. The
 // two sides are better laid together afterwards by everything they share (see weave.js). A point
 // that crosses a cut is solved once on each side, so the same point can turn up in two parts.
-export function placeParts(sightings, turning, { rounds = 4, soft = 0.4, least = 3, spread = 6, tie = 8 } = {}) {
+// again: how many times a part may be solved over without the cameras that turned out to have no
+// spot (see solvePart); 0 leaves them out of the answer and lets the rest stand as it came.
+export function placeParts(sightings, turning, { rounds = 4, soft = 0.4, least = 3, spread = 6, tie = 8, again = 2 } = {}) {
   const world = sightings.map((s) => {
     const R = turning[s[0]];
     const v = [R[0] * s[2] + R[1] * s[3] + R[2] * s[4], R[3] * s[2] + R[4] * s[3] + R[5] * s[4], R[6] * s[2] + R[7] * s[3] + R[8] * s[4]];
@@ -156,7 +158,7 @@ export function placeParts(sightings, turning, { rounds = 4, soft = 0.4, least =
   });
   return [...groups.values()]
     .sort((a, b) => b.length - a.length)
-    .map((used) => solvePart(keyed, world, used, { rounds, soft }, (key) => (original.has(key) ? original.get(key) : key)))
+    .map((used) => solvePart(keyed, world, used, { rounds, soft }, (key) => (original.has(key) ? original.get(key) : key), again))
     .filter(Boolean);
 }
 

@@ -230,30 +230,73 @@ async function cameraNotes(video) {
   return notes;
 }
 
-// Sets the camera to 60 pictures a second, if it can be with the picture otherwise as it is.
-// Resolves to what came of it, for the notes: { ok, was, now } or { ok: false, why }.
-async function quicken(video) {
-  const out = { ok: false };
+// Sets the camera to 60 pictures a second, with the picture as it is. Left to choose, a phone may
+// change the picture along with the rate (an iPhone 16 Pro went from 720x1280 to 960x1280: its
+// own 16:9 picture comes at 30 a second only), so the picture's size is asked for with it: longer
+// side first, as cameras give their sizes whichever way the phone is held, and failing that as
+// the picture stands. Should the picture come in another shape all the same, the middle of it
+// that has the old shape is used (`crop`: the same view, if the camera has only added to the
+// picture's sides).
+// Resolves to what came of it, for the notes: { ok, was, now, tries, crop } or { ok: false, why }.
+// (Exported for tools/check-quicken.mjs, which tries it on stand-ins for cameras.)
+export async function quicken(video) {
+  const out = { ok: false, tries: [] };
+  let track = null;
+  let asked = {};
   try {
-    const track = video.srcObject.getVideoTracks()[0];
+    track = video.srcObject.getVideoTracks()[0];
     out.was = track.getSettings?.();
     const most = track.getCapabilities?.().frameRate?.max;
     if (!(most >= 50)) throw new Error(`this camera gives ${most ?? 'an unknown number of'} pictures a second at most`);
-    const asked = track.getConstraints?.() || {};
+    asked = track.getConstraints?.() || {};
     const shape = [video.videoWidth, video.videoHeight];
-    await track.applyConstraints({ ...asked, frameRate: { ideal: 60 } });
-    await sleep(400); // the first pictures after the change
-    if (video.videoWidth !== shape[0] || video.videoHeight !== shape[1]) {
-      // A picture of another shape is another view of the lights than the scan knows: back as it was.
-      const became = `${video.videoWidth}x${video.videoHeight}`;
-      await track.applyConstraints(asked).catch(() => {});
-      await sleep(400);
-      throw new Error(`the picture became ${became}`);
+    const [long, short] = [Math.max(...shape), Math.min(...shape)];
+    const rate = { frameRate: { ideal: 60 } };
+    const ways = [
+      ['longer side first', { ...asked, width: { ideal: long }, height: { ideal: short }, ...rate }],
+      ['as it stands', { ...asked, width: { ideal: shape[0] }, height: { ideal: shape[1] }, ...rate }],
+      ['the rate alone', { ...asked, ...rate }],
+    ].filter(([, ask], i, all) => all.findIndex(([, other]) => JSON.stringify(other) === JSON.stringify(ask)) === i);
+    let other = null; // a way that gives 60 a second, with a picture of another shape
+    let now = null; // the way in force
+    for (const [name, ask] of ways) {
+      try {
+        await track.applyConstraints(ask);
+      } catch (err) {
+        out.tries.push([name, null, String(err?.name ?? err)]);
+        continue;
+      }
+      now = name;
+      await sleep(400); // the first pictures after the change
+      const got = [video.videoWidth, video.videoHeight];
+      const comes = track.getSettings?.().frameRate;
+      out.tries.push([name, got, comes ?? null]);
+      if (comes < 50) continue;
+      if (got[0] === shape[0] && got[1] === shape[1]) {
+        out.ok = true;
+        break;
+      }
+      other ??= [name, ask];
     }
+    if (!out.ok && other) {
+      if (now !== other[0]) {
+        await track.applyConstraints(other[1]);
+        await sleep(400);
+      }
+      // The middle of the new picture that has the old one's shape.
+      const [w, h] = [video.videoWidth, video.videoHeight];
+      const sw = Math.min(w, Math.round((h * shape[0]) / shape[1]));
+      const sh = Math.min(h, Math.round((sw * shape[1]) / shape[0]));
+      out.crop = { sx: Math.round((w - sw) / 2), sy: Math.round((h - sh) / 2), sw, sh, of: [w, h] };
+      out.ok = sw > 0 && sh > 0;
+    }
+    if (!out.ok) throw new Error('the camera stayed at its ordinary rate');
     out.now = track.getSettings?.();
-    out.ok = true;
   } catch (err) {
+    out.ok = false;
     out.why = err.message;
+    // Back as it was, if anything was changed.
+    if (out.tries.length) await track?.applyConstraints(asked).then(() => sleep(400), () => {});
   }
   return out;
 }
@@ -310,9 +353,14 @@ function createSolver() {
 // setting (and why not), the pictures a second that came, and how long a step was shown at the end.
 export async function newScan({ video, count, sendFrame, signal, until, onStatus, onProgress, motion, replay = null, lab = null, quick = false }) {
   const asked = replay ? ['replayed', 'replayed'] : await motion;
+  // (Where setting the camera to 60 a second changes the picture, the scan looks at the part of
+  // it that has the shape the picture had before: `crop`.)
+  const before = replay ? replay.picture : [video.videoWidth, video.videoHeight];
   const fast = replay || !quick ? null : lab ? { ok: true, lab: true } : await quicken(video);
-  const W = replay ? replay.picture[0] : Math.min(720, video.videoWidth);
-  const H = replay ? replay.picture[1] : Math.round((W * video.videoHeight) / video.videoWidth);
+  const crop = fast?.ok ? fast.crop ?? null : null;
+  const shape = replay || crop ? before : [video.videoWidth, video.videoHeight];
+  const W = replay ? shape[0] : Math.min(720, shape[0]);
+  const H = replay ? shape[1] : Math.round((W * shape[1]) / shape[0]);
   const screenAngle = replay ? replay.screen?.angle || 0 : screen.orientation?.angle || 0;
   const turning = createTurning({ screenAngle, keep: replay ? Infinity : 4000 });
   const focal = lab ? lab.focal * H : FOCAL * Math.max(W, H);
@@ -344,13 +392,17 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   let hold = HOLD; // how long a step is shown just now
   let rate = null; // pictures a second, of late (measured only with `quick`)
 
-  // Reads the codes and works the map out from one picture in every `every`.
+  // Reads the codes and works the map out from one picture in every `every`. During the walk
+  // (`all` false) each working-out carries on from how the last had gathered the dots into
+  // lights, which keeps it short however long the walk; the one at the end begins from nothing.
+  let carried = null;
   const work = async (every, all = true, readied = null) => {
     const began = performance.now();
     const read = follower.read(all);
     const job = follower.sightings(every);
     readied?.(performance.now() - began);
-    const answer = job.sightings.length ? await solver.solve({ sightings: job.sightings, turning: job.turning, lightOf: [...job.lightOf], sizeOf: [...job.sizeOf], count }) : null;
+    const answer = job.sightings.length ? await solver.solve({ sightings: job.sightings, turning: job.turning, lightOf: [...job.lightOf], sizeOf: [...job.sizeOf], count, begin: all ? null : carried }) : null;
+    if (!all) carried = answer?.stands && !answer.trouble ? answer.stands : null;
     if (answer?.trouble && troubles.length < 40) troubles.push([Math.round((performance.now() - began) / 100) / 10, answer.trouble]);
     return { made: answer?.lights ? answer : null, read };
   };
@@ -450,7 +502,13 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     return points;
   };
   let still = false;
-  const show = (points, seconds) => onProgress({ points, placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, onTree: painting && !replay, quick: hold < 110 });
+  // Why "Faster", asked for, is not in use (or null): the camera would not have it, or the
+  // pictures are not coming fast enough for shorter steps.
+  const slow = (seconds) => (!fast ? null : !fast.ok ? 'the camera would not be set to 60 pictures a second' : seconds > 4 && hold >= 110 ? `only ${rate ? Math.round(rate) : 'half the'} pictures a second are coming` : null);
+  // (Where only the middle of the camera's picture is looked at, the marks are put where they
+  // belong in the whole of it, which is what the screen shows.)
+  const onScreen = (points) => (crop ? points.map((p) => ({ ...p, x: (crop.sx + p.x * crop.sw) / crop.of[0], y: (crop.sy + p.y * crop.sh) / crop.of[1] })) : points);
+  const show = (points, seconds) => onProgress({ points: onScreen(points), placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, onTree: painting && !replay, quick: hold < 110, slow: slow(seconds) });
   const SAY = 'Move steadily round the lights, as far round as you can get, keeping them in the picture. On the tree, a light blinks red and green once it is placed, a couple of seconds after the camera has a clear view of it, and red and blue until then. When everything in view is green, move on; keep stepping sideways rather than turning on the spot.';
   // A step of the pattern as it is sent: the placed lights with their blue shown as green.
   const [paintGreen, paintBlue] = PAINT ? [Math.round(255 * PAINT.green), Math.round(255 * PAINT.blue)] : [0, 0];
@@ -535,7 +593,8 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
           done = true;
           clearTimeout(timer);
           const began = performance.now();
-          ctx.drawImage(video, 0, 0, W, H);
+          if (crop) ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, W, H);
+          else ctx.drawImage(video, 0, 0, W, H);
           const lights = find(ctx.getImageData(0, 0, W, H).data);
           if (kept + lights.length * 5 <= KEPT_MOST) {
             const flat = new Int16Array(lights.length * 5);
