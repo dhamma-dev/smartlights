@@ -23,6 +23,13 @@ const PW = 480; // paint canvas width in pixels
 
 const stage = $('#stage');
 const video = $('#video');
+
+// "Faster", for the new scan: the camera at 60 pictures a second and the lights blinking half as
+// fast again. A choice, since quick flashing troubles some people; remembered on this phone.
+let quick = localStorage.getItem('quick') === '1';
+// Whether the camera in use can take 60 pictures a second (the simulator's always can).
+const canQuick = () => LAB || video.srcObject?.getVideoTracks?.()[0]?.getCapabilities?.().frameRate?.max >= 50;
+
 const paint = $('#paint'); // what is shown and sampled: effect + ink
 const overlay = $('#overlay'); // light position markers
 const pctx = paint.getContext('2d', { willReadFrequently: true });
@@ -189,6 +196,8 @@ function refresh() {
   $('#btn-capture').disabled = !video.srcObject || state.busy;
   $('#btn-paint').disabled = (!video.srcObject && !REPLAY) || state.busy;
   $('#btn-paint').hidden = state.scanning;
+  $('#btn-quick').hidden = state.busy || REPLAY || !video.srcObject || !canQuick();
+  $('#btn-quick').classList.toggle('on', quick);
   $('#btn-calibrate').hidden = state.scanning;
   $('#btn-finish').hidden = !state.scanning;
   $('#btn-camera').hidden = !!video.srcObject || state.busy;
@@ -213,7 +222,7 @@ async function startCamera() {
   if (LAB) {
     const sim = $('#simframe').contentDocument?.getElementById('scene');
     if (!sim) throw new Error('The simulator is still loading. Try again in a moment.');
-    stream = sim.captureStream(30);
+    stream = sim.captureStream(quick ? 60 : 30);
   } else {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('This page cannot use the camera. Open the https:// address the server printed.');
@@ -492,9 +501,12 @@ async function runPaint(motion) {
     }
     // In the lab the simulator's camera walks round by itself, and says how it is turned.
     const lab = LAB && !REPLAY ? { turning: () => simCamera().turning(), focal: simCamera().focal() } : null;
+    const faster = quick && !REPLAY && canQuick();
+    // (The simulator's pictures are taken at the rate asked for when its "camera" is started.)
+    if (lab && faster !== (video.srcObject.getVideoTracks()[0].getSettings?.().frameRate > 45)) await startCamera();
     if (lab) simCamera().walk(true);
     const made = await newScan({
-      video, count: state.count, sendFrame, signal: abort.signal, onStatus: say, motion, replay, lab,
+      video, count: state.count, sendFrame, signal: abort.signal, onStatus: say, motion, replay, lab, quick: faster,
       until: new Promise((done) => (finishWalk = done)),
       onProgress(now) {
         state.preview = now.points;
@@ -507,7 +519,7 @@ async function runPaint(motion) {
           say(`${now.placed} of ${state.count} lights placed. ` + {
             still: 'Some lights here have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
             quiet: `No new one for a while. If the ones ${todo} cannot be reached, tap Finish: they are put between their neighbours.`,
-            walk: `Go after the ones ${todo}: each takes a couple of seconds in clear view. When all in view are done, move on round; then tap Finish.`,
+            walk: `Go after the ones ${todo}: each takes ${now.quick ? 'a second or so' : 'a couple of seconds'} in clear view. When all in view are done, move on round; then tap Finish.`,
           }[advice]);
         }
         drawOverlay();
@@ -527,7 +539,11 @@ async function runPaint(motion) {
     say(`Placed ${made.seen} of ${made.count} lights from a walk of ${Math.round(made.seconds)} seconds` +
       (rest ? `; the other ${rest} are put on the wire between their neighbours` : '') +
       `. Saved as "${view.name}", a map of its own.` + (others ? ' The map in use can be changed under Map.' : '') +
-      (REPLAY ? '' : rest ? ' On the tree for a moment: green lights were placed, red ones were never seen.' : ' On the tree for a moment: every light green.'));
+      (REPLAY ? '' : rest ? ' On the tree for a moment: green lights were placed, red ones were never seen.' : ' On the tree for a moment: every light green.') +
+      // Faster, asked for and not had: said, since the walk will have felt no quicker.
+      (!made.quick || (made.quick.ok && made.quick.hold < 110) ? ''
+        : made.quick.ok ? ` (Faster was on, but only ${made.quick.rate ?? 'half the'} pictures a second came, so the lights blinked at nearly their ordinary pace.)`
+          : ` (Faster was on, but the camera would not be set to 60 pictures a second: ${made.quick.why}.)`));
     if (!REPLAY) {
       // The outcome on the tree itself, held for a few seconds before the lights go back to playing.
       const outcome = new Uint8Array(made.count * 3);
@@ -1257,6 +1273,14 @@ $('#btn-capture').onclick = () => {
 };
 // (The phone hands out motion readings only if asked right in the tap.)
 $('#btn-paint').onclick = () => runPaint(REPLAY ? null : askMotion());
+$('#btn-quick').onclick = () => {
+  quick = !quick;
+  localStorage.setItem('quick', quick ? '1' : '0');
+  refresh();
+  say(quick
+    ? 'Faster is on for the new scan: the camera takes 60 pictures a second and the lights blink half as fast again, so each is read in a second or so. Leave it off if flashing lights trouble anyone who can see them.'
+    : 'Faster is off: the new scan blinks at its ordinary pace.');
+};
 $('#btn-finish').onclick = () => finishWalk?.();
 $('#btn-cancel').onclick = () => abort?.abort();
 
