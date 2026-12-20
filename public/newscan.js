@@ -14,7 +14,7 @@ import { makePattern } from './pattern.js';
 import { createTurning } from './turning.js';
 import { createFollower } from './follow.js';
 import { createBearings } from './bearings.js';
-import { weavePlain, asLayout, keepPlaced, between } from './weave.js';
+import { weavePlain, weaveStill, asLayout, keepPlaced, between } from './weave.js';
 import { flatten } from './angle.js';
 
 const HOLD = 130; // milliseconds each step of the pattern is shown
@@ -394,6 +394,7 @@ function createSolver() {
 //   can (in the lab, the simulator's pictures are taken as they come).
 // Returns { count, aspect, points, solved, seen, seconds, pictures, quick, later }: a viewpoint from where
 // the walk began (aspect, points) and the map itself (solved: { points, sure, pictures, seconds });
+// from a phone that never left its spot, the lights as seen from there, with solved.flat true;
 // `later()`, to be called once the map is saved, hands what the phone saw to the server;
 // quick is null unless asked for, else { ok, why, rate, hold }: whether the camera took the
 // setting (and why not), the pictures a second that came, and how long a step was shown at the end.
@@ -590,7 +591,8 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   // (Where only the middle of the camera's picture is looked at, the marks are put where they
   // belong in the whole of it, which is what the screen shows.)
   const onScreen = (points) => (crop ? points.map((p) => ({ ...p, x: (crop.sx + p.x * crop.sw) / crop.of[0], y: (crop.sy + p.y * crop.sh) / crop.of[1], ...(p.r ? { r: (p.r * crop.sw) / crop.of[0] } : {}) })) : points);
-  const show = (points, seconds) => onProgress({ points: onScreen(points), placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, marks: placed.size > MARK_FROM * count && placed.size < count, onTree: painting && !replay, quick: hold < 110, slow: slow(seconds) });
+  // (read: lights whose codes have been read so far, placed or not.)
+  const show = (points, seconds) => onProgress({ points: onScreen(points), placed: placed.size, read: new Set([...placed, ...waited.keys()]).size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, marks: placed.size > MARK_FROM * count && placed.size < count, onTree: painting && !replay, quick: hold < 110, slow: slow(seconds) });
   const SAY = 'Move steadily round the lights, as far round as you can get, keeping them in the picture. On the tree, a light blinks red and green once it is placed, a couple of seconds after the camera has a clear view of it, and red and blue until then. When everything in view is green, move on; keep stepping sideways rather than turning on the spot.';
   // A step of the pattern as it is sent: the placed lights with their blue shown as green.
   const [paintGreen, paintBlue] = PAINT ? [Math.round(255 * PAINT.green), Math.round(255 * PAINT.blue)] : [0, 0];
@@ -785,6 +787,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   // last working-out during the walk is kept.
   const fellBack = !made && !!map;
   if (fellBack) made = map;
+  const few = Math.min(10, count / 2); // lights placed, under which there is no map to speak of
   // Likewise should it place fewer lights than the map did as it stood when the walk ended (a
   // part of the walk that the last working-out could not lay beside the rest, say): the lights
   // were shown on the tree as placed, and placed they stay.
@@ -796,6 +799,21 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   if (made && map && made !== map) made = { ...made, lights: keepPlaced(map.lights, made.lights, { wire: made.wire }) };
   const keptLights = made ? made.lights.flatMap((l, i) => (l.how === 'kept' ? [i] : [])) : []; // for the notes
   if (made) made = { ...made, seen: made.lights.filter((l) => l.how === 'seen' || l.how === 'kept').length };
+  // From one spot: next to nothing placed, since the phone was held in one place (or stood on
+  // something) and a light is placed only once it has been seen from two spots some way apart.
+  // Which way each light lies from there was read all the same, and that is kept: the lights as
+  // seen from that spot, flat, like a picture of them (see `weaveStill`). It is what there is to
+  // be had from one spot, and a map to use until the lights are scanned with a step to the side.
+  let oneSpot = null;
+  if (!(made?.seen >= few)) {
+    try {
+      const job = follower.sightings(Math.max(2, Math.ceil(follower.pictures / 1500)));
+      const flat = job.sightings.length ? weaveStill(job.sightings, job.turning, job.lightOf, { count, sizeOf: job.sizeOf }) : null;
+      if (flat && flat.seen >= few && flat.seen > (made?.seen ?? 0)) ((made = flat), (oneSpot = flat.still));
+    } catch (err) {
+      troubles.push([Math.round(seconds * 10) / 10, `from one spot: ${String(err?.stack ?? err).slice(0, 400)}`]);
+    }
+  }
   if (!read) {
     try {
       read = follower.read();
@@ -803,7 +821,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
       read = null;
     }
   }
-  Object.assign(notes, { read, fellBack, keptLive, keptLights, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
+  Object.assign(notes, { read, fellBack, keptLive, keptLights, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle, ...(oneSpot ? { still: oneSpot } : {}) } });
   // What the phone saw, for looking into afterwards. It is by far the biggest thing the scan
   // makes (tens of megabytes), so where there is a map, the map is saved first: the page is given
   // `later` to call once that is done. (Until 19 Dec it was put together the moment the map was
@@ -812,9 +830,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   if (replay) console.debug('new scan', JSON.stringify({ read, solves, troubles, fellBack, keptLive, keptLights, inPaint, plain, paintStopped, spots, hinted: notes.hinted }));
   // (How well the pictures keep time with the pattern is only a sign: where lights were read by
   // their blinking and placed, the pattern was plainly seen, whatever the sign says.)
-  const failed = !read || (!(read.fit > 0.3) && !(made?.seen >= Math.min(10, count / 2)))
+  const failed = !read || (!(read.fit > 0.3) && !(made?.seen >= few))
     ? 'The lights could not be seen blinking their pattern. Check they are on and in the picture, and that the room is not too bright, then scan again.'
-    : !made || made.seen < Math.min(10, count / 2)
+    : !made || made.seen < few
       ? `Only ${made?.seen ?? 0} of ${count} lights could be placed. Each light has to be seen from more than one side: walk further round, slowly, keeping the lights in the picture, and scan again.`
       : null;
   if (failed) {
@@ -827,7 +845,8 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const short = (v) => Math.round(v * 1e4) / 1e4;
   return {
     count, aspect: flat.aspect, points: flat.points,
-    solved: { points: layout.points.map((p) => p.map(short)), sure: layout.sure, pictures: follower.pictures, seconds: Math.round(seconds) },
+    // (flat: the lights as seen from one spot, which is no map of them in 3D.)
+    solved: { points: layout.points.map((p) => p.map(short)), sure: layout.sure, pictures: follower.pictures, seconds: Math.round(seconds), ...(oneSpot ? { flat: true } : {}) },
     seen: made.seen, seconds, pictures: follower.pictures,
     quick: fast && { ok: fast.ok, why: fast.why ?? null, rate: rate && Math.round(rate), hold },
     later: replay ? null : hand,

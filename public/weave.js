@@ -23,6 +23,9 @@
 //     which rules out images and glints wherever a neighbour is known;
 //   - lights never seen are put on the wire between the ones that were.
 //
+// A walk on which the camera never left its spot gives no such map: nothing then tells how far
+// off any light is. What it does give is the lights as seen from there (`weaveStill`).
+//
 // Nothing here touches the page, so it runs the same in a worker or in Node.
 
 import { placeParts, standing } from './place.js';
@@ -278,6 +281,23 @@ function meeting(rays) {
   return [inv[0] * b[0] + inv[1] * b[1] + inv[2] * b[2], inv[1] * b[0] + inv[3] * b[1] + inv[4] * b[2], inv[2] * b[0] + inv[4] * b[1] + inv[5] * b[2]];
 }
 
+// The lights never seen lie on the wire between the nearest ones that were, either side.
+function onTheWire(lights) {
+  const known = lights.flatMap((l, i) => (l.at ? [i] : []));
+  for (let i = 0; i < lights.length && known.length; i++) {
+    if (lights[i].at) continue;
+    const before = known.filter((k) => k < i).pop();
+    const after = known.find((k) => k > i);
+    if (before === undefined) lights[i].at = [...lights[after].at];
+    else if (after === undefined) lights[i].at = [...lights[before].at];
+    else {
+      const t = (i - before) / (after - before);
+      lights[i].at = lights[before].at.map((v, c) => v + t * (lights[after].at[c] - v));
+    }
+  }
+  return lights;
+}
+
 // sightings, turning: as place() takes them. lightOf: Map from each point to the light whose code
 // it blinked. count: how many lights there are. sizeOf (optional): Map from each point to how big
 // its dot usually was. strays: false leaves out the dots that got no place of their own in the
@@ -473,20 +493,7 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   }
   const { parts } = frame;
   const { chosen, wire } = choose(groups, count, {});
-  const lights = Array.from({ length: count }, (_, i) => (chosen.has(i) ? { at: chosen.get(i).at, seen: chosen.get(i).seen, how: 'seen' } : { at: null, seen: 0, how: 'guessed' }));
-  // The rest lie on the wire between the nearest lights that were seen, either side.
-  const known = [...chosen.keys()].sort((a, b) => a - b);
-  for (let i = 0; i < count && known.length; i++) {
-    if (lights[i].at) continue;
-    const before = known.filter((k) => k < i).pop();
-    const after = known.find((k) => k > i);
-    if (before === undefined) lights[i].at = [...lights[after].at];
-    else if (after === undefined) lights[i].at = [...lights[before].at];
-    else {
-      const t = (i - before) / (after - before);
-      lights[i].at = lights[before].at.map((v, c) => v + t * (lights[after].at[c] - v));
-    }
-  }
+  const lights = onTheWire(Array.from({ length: count }, (_, i) => (chosen.has(i) ? { at: chosen.get(i).at, seen: chosen.get(i).seen, how: 'seen' } : { at: null, seen: 0, how: 'guessed' })));
   return {
     lights,
     cameras: frame.cameras,
@@ -497,6 +504,102 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     wire,
     angle: parts[0].angle,
     stands: new Map([...onward, ...[...gone].map((id) => [id, null])]),
+  };
+}
+
+// The lights as seen from one spot, for a walk on which the camera never left it (held in the
+// hand and turned, or stood on something): no light can then be placed, since nothing tells how
+// far off it is, but which way each one lies is known as well as on any walk. So they are laid
+// out as a picture taken from that spot would show them, on a flat upright sheet one unit from
+// the camera, square to the middle of them all. Unlike a picture it is upright however the phone
+// was held (the turning knows which way is down), and it takes in whatever the phone was turned
+// to, not only what one picture holds.
+// sightings, turning, lightOf, count, sizeOf: as `weave` takes them.
+// same: dots of one light that lie within this many degrees of each other are one thing (the
+//   bulb, followed afresh each time the camera came back to it); what lies further off is its
+//   glint or its image in a window, and the wire between neighbours chooses among them as ever.
+// sway: the camera counts as having kept to its spot if the dots, each for as long as it was
+//   followed, kept to their directions this closely (degrees: nine sightings in ten of the
+//   middling dot). A hand holding a phone still moves it a centimetre or two, which is half a
+//   degree for a light a metre or two off; a step to the side is ten degrees and more. (On the
+//   six walks recorded with the pattern now in use it was 3.6 to 6.5 degrees.)
+// most: a light further than this (degrees) from the middle of them all is drawn in to there,
+//   since a flat sheet has no place for what lies off to the side of the camera or behind it.
+// Returns what `weave` does, with still: { sway (degrees), dots, facing: the level way the sheet
+// is looked at from the camera }, or null if no code was read or the camera did not keep to one spot.
+export function weaveStill(sightings, turning, lightOf, { count, sizeOf = null, same = 1.5, sway = 2.5, most = 75 } = {}) {
+  const unit = (v) => {
+    const n = Math.hypot(...v) || 1;
+    return [v[0] / n, v[1] / n, v[2] / n];
+  };
+  const apart = (a, b) => (Math.acos(Math.max(-1, Math.min(1, dot(a, b)))) * 180) / Math.PI;
+  const ofDot = new Map(); // each dot's lines of sight, in the world's directions
+  for (const [k, id, x, y, z] of sightings) {
+    const R = turning[k];
+    if (!R || lightOf.get(id) === undefined) continue;
+    (ofDot.get(id) || ofDot.set(id, []).get(id)).push(unit([R[0] * x + R[1] * y + R[2] * z, R[3] * x + R[4] * y + R[5] * z, R[6] * x + R[7] * y + R[8] * z]));
+  }
+  const points = [];
+  const swayed = [];
+  for (const [id, rays] of ofDot) {
+    if (rays.length < 3) continue;
+    const at = unit([0, 1, 2].map((c) => middle(rays.map((ray) => ray[c]))));
+    if (rays.length >= 8) {
+      const off = rays.map((ray) => apart(ray, at)).sort((a, b) => a - b);
+      swayed.push(off[Math.floor(0.9 * (off.length - 1))]);
+    }
+    points.push({ id, light: lightOf.get(id), at, seen: rays.length, weight: rays.length * (sizeOf?.get(id) ?? 1) });
+  }
+  const swung = swayed.length ? middle(swayed) : 0;
+  if (!points.length || swung > sway) return null;
+  // Dots of one light that point one way are one thing, and it lies where the best seen of them does.
+  const groups = [];
+  const byLight = new Map();
+  for (const p of points) (byLight.get(p.light) || byLight.set(p.light, []).get(p.light)).push(p);
+  for (const list of byLight.values()) {
+    const mine = [];
+    for (const p of list.sort((a, b) => b.weight - a.weight)) {
+      const g = mine.find((one) => apart(one.at, p.at) < same);
+      if (g) (g.seen += p.seen), (g.weight += p.weight), g.dots.add(p.id);
+      else mine.push({ id: p.id, light: p.light, at: p.at, seen: p.seen, weight: p.weight, dots: new Set([p.id]) });
+    }
+    groups.push(...mine);
+  }
+  const { chosen, wire } = choose(groups, count, {});
+  if (!chosen.size) return null;
+  // The sheet: square to the middle of the lights chosen, its own "right" level. (Aimed nearly
+  // straight up or down there is no level right to go by: the camera's own, as it was first held, is taken.)
+  const m = unit([0, 1, 2].map((c) => [...chosen.values()].reduce((sum, g) => sum + g.at[c], 0)));
+  let right = [m[1], -m[0], 0];
+  if (Math.hypot(...right) < 0.2) {
+    const R = turning[sightings[0][0]];
+    const along = R[0] * m[0] + R[3] * m[1] + R[6] * m[2];
+    right = [R[0] - along * m[0], R[3] - along * m[1], R[6] - along * m[2]];
+  }
+  right = unit(right);
+  const up = [right[1] * m[2] - right[2] * m[1], right[2] * m[0] - right[0] * m[2], right[0] * m[1] - right[1] * m[0]];
+  // And stood upright in the world, one unit from the camera, the way the camera faced (or, for
+  // lights overhead or underfoot, the way the top of that picture lay).
+  const level = (v) => (Math.hypot(v[0], v[1]) > 0.2 ? unit([v[0], v[1], 0]) : null);
+  const facing = level(m) || level(up) || [1, 0, 0];
+  const least = Math.cos((most * Math.PI) / 180);
+  const onSheet = (d) => {
+    const along = Math.max(least, dot(d, m));
+    const [a, b] = [dot(d, right) / along, dot(d, up) / along];
+    return [facing[0] + a * facing[1], facing[1] - a * facing[0], b];
+  };
+  const lights = onTheWire(Array.from({ length: count }, (_, i) => (chosen.has(i) ? { at: onSheet(chosen.get(i).at), seen: chosen.get(i).seen, how: 'seen' } : { at: null, seen: 0, how: 'guessed' })));
+  return {
+    lights,
+    cameras: new Map([[sightings[0][0], [0, 0, 0]]]),
+    points: groups.map((g) => ({ light: g.light, at: onSheet(g.at), seen: g.seen, dots: g.dots.size })),
+    seen: chosen.size,
+    parts: 1,
+    joined: 1,
+    wire,
+    angle: 0,
+    stands: new Map(),
+    still: { sway: Math.round(swung * 100) / 100, dots: points.length, facing },
   };
 }
 
@@ -616,7 +719,8 @@ export function asLayout(made) {
   const seen = made.lights.filter((l) => l.how === 'seen').map((l) => l.at);
   const centre = [0, 1, 2].map((c) => middle(seen.map((p) => p[c])));
   const cameras = [...made.cameras].sort((a, b) => a[0] - b[0]);
-  const from = cameras.length ? sub(cameras[0][1], centre) : [1, 0, 0];
+  // (The lights as seen from one spot are a flat sheet, and are looked at square on: `weaveStill`.)
+  const from = made.still ? made.still.facing.map((v) => -v) : cameras.length ? sub(cameras[0][1], centre) : [1, 0, 0];
   const level = Math.hypot(from[0], from[1]) || 1;
   const z = level > 1e-9 ? [from[0] / level, from[1] / level] : [1, 0]; // the world's z is up: level is its x and y
   const reach = seen.map((p) => far(p, centre)).sort((a, b) => a - b);
