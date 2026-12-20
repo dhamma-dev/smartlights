@@ -10,6 +10,10 @@
 //   - dots that claim one light and sit at one spot become a single point, and so do points of
 //     one light, seen from different sides, whose lines of sight cross; and it is all solved
 //     again, now as one piece;
+//   - a picture whose camera got no spot in all that (after the camera looked away and came
+//     back every dot is a new one, and a few seconds of them are too little to be solved by
+//     themselves) gets one from the placed lights it shows, and so its dots can be told for the
+//     lights they are (during the walk only: see `weavePlain`);
 //   - a dot that could not be placed by itself, because the camera hardly moved while it was
 //     followed (someone standing in one spot and turning the phone), is taken for the point of
 //     its light that it was seen to lie on; failing that it is placed from what little the
@@ -20,7 +24,7 @@
 //
 // Nothing here touches the page, so it runs the same in a worker or in Node.
 
-import { placeParts } from './place.js';
+import { placeParts, standing } from './place.js';
 
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const far = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
@@ -279,6 +283,8 @@ function meeting(rays) {
 // solve (they are otherwise taken for the point of their light they lie on, or placed from what
 // little the camera moved). same: two points of one light, seen from different sides, whose
 // lines of sight cross this closely (degrees) are one thing (see `gather`); 0 for never.
+// stand: a picture whose camera got no spot in the solve is given one where the lines of sight
+// to three or more placed lights in it meet this closely (degrees; see `stood`); 0 for never.
 // begin (optional): `stands` as an earlier weaving of the same walk
 // returned it: dots that one had gathered into a single point stay gathered, and dots it found
 // not to be fixed things (they stand for null there) stay left out. A weaving from
@@ -289,7 +295,7 @@ function meeting(rays) {
 //   is known), cameras: Map picture -> [x, y, z], seen, parts, joined, wire, angle, stands } or null.
 // The frame is the world's that the turning was given in; the size is set by the lights being,
 // on average, about one unit from the camera.
-export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, same = 0.5, strays = true, begin = null, ...options } = {}) {
+export function weave(sightings, turning, lightOf, { count, sizeOf = null, near = 0.02, joinNear = 0.03, need = 4, passes = 3, on = 0.5, low = 2.5, same = 0.5, stand = 0.5, strays = true, begin = null, ...options } = {}) {
   let stands = new Map(); // dot -> the dot that stands for its group
   const gone = new Set(); // dots that turned out not to be fixed things (see `steady` in place.js): left out from then on
   const solve = (adrift) => {
@@ -314,12 +320,12 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     return [[cameras.get(k), [v[0] / len, v[1] / len, v[2] / len], k]];
   });
   // The dots that got no place of their own, with their lines of sight.
-  const unplaced = (frame) => {
+  const unplaced = (frame, cameras = frame.cameras) => {
     const placed = new Set(frame.points.map((p) => p.id));
     const list = [];
     for (const id of ofDot.keys()) {
       if (stands.has(id) || placed.has(id) || gone.has(id)) continue;
-      const rays = raysOf(id, frame.cameras);
+      const rays = raysOf(id, cameras);
       if (rays.length >= 2) list.push({ id, light: lightOf.get(id), rays });
     }
     return list;
@@ -333,6 +339,60 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
       if (miss < on && !(best?.miss <= miss)) best = { g, miss };
     }
     return best?.g ?? null;
+  };
+  // Where the camera stood in the pictures that got no spot in the solve. After the camera
+  // looked away and came back, or close to the lights with a handful in view, every dot is a
+  // new one, and until the camera has moved a good way none of them can be solved: the look is
+  // not tied to the walk before it, and what it shows for the first time waits. But some of
+  // what it shows are lights already placed, and three lines of sight to places that are known
+  // meet at the camera. (Which of a light's points a dot is, the bulb or its image in the
+  // window, is not known beforehand: each is tried, and three different lights must agree.) A
+  // spot found so is used for one thing only, to tell which placed point a dot of that picture
+  // lies on: from the next solve on the dot stands for that point, and the picture is solved
+  // with all the rest.
+  // The pictures from before the first one that was solved are left alone. On one recorded walk
+  // (its first eleven seconds, a few lights in view) spots were found for them readily, three
+  // or four lights agreeing, and with that opening tied in, two lights seen only then came out
+  // some 16 cm from where they are. Why is not known; no later pictures have done the like on
+  // any walk recorded so far, and requiring more lights to agree (up to eight), a larger map
+  // first, or lights spread wider in the picture did not keep those two from going wrong.
+  const stood = (frame, points) => {
+    const ofLight = new Map(); // each light's points, the most seen first, three at most
+    for (const g of points) if (g.at) (ofLight.get(g.light) || ofLight.set(g.light, []).get(g.light)).push(g);
+    for (const list of ofLight.values()) list.sort((a, b) => b.weight - a.weight).splice(3);
+    const byPicture = new Map();
+    sightings.forEach((s, n) => {
+      if (frame.cameras.has(s[0]) || gone.has(s[1]) || !ofLight.has(lightOf.get(s[1]))) return;
+      (byPicture.get(s[0]) || byPicture.set(s[0], []).get(s[0])).push(n);
+    });
+    const found = new Map();
+    const gate = Math.tan((1.5 * stand * Math.PI) / 180);
+    let first = Infinity; // the earliest picture whose camera has a spot from the solve
+    for (const k of frame.cameras.keys()) first = Math.min(first, k);
+    for (const [k, list] of byPicture) {
+      if (k < first) continue;
+      if (new Set(list.map((n) => lightOf.get(sightings[n][1]))).size < 3) continue;
+      const R = turning[k];
+      const at = [];
+      const dirs = [];
+      const which = [];
+      for (const n of list) {
+        const [, id, x, y, z] = sightings[n];
+        const v = [R[0] * x + R[1] * y + R[2] * z, R[3] * x + R[4] * y + R[5] * z, R[6] * x + R[7] * y + R[8] * z];
+        const len = Math.hypot(...v);
+        for (const g of ofLight.get(lightOf.get(id))) at.push(g.at), dirs.push([v[0] / len, v[1] / len, v[2] / len]), which.push(g.light);
+      }
+      const spot = standing(at, dirs, { soft: stand, need: 3 });
+      if (!spot) continue;
+      const agree = new Set();
+      at.forEach((p, i) => {
+        const to = sub(p, spot.at);
+        const along = dot(to, dirs[i]);
+        if (along > 0 && Math.hypot(to[0] - along * dirs[i][0], to[1] - along * dirs[i][1], to[2] - along * dirs[i][2]) < gate * along) agree.add(which[i]);
+      });
+      if (agree.size >= 3) found.set(k, spot.at);
+    }
+    return found;
   };
   let frame = null;
   let groups = null;
@@ -373,7 +433,8 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     const next = new Map(stands);
     for (const [id, to] of stands) if (made.lead.has(to) && made.lead.get(to) !== to) next.set(id, made.lead.get(to)), changed++;
     for (const [id, to] of made.lead) if (id !== to && !next.has(id)) next.set(id, to), changed++;
-    for (const loose of strays ? unplaced(frame) : []) {
+    const also = strays && stand > 0 ? stood(frame, groups) : null;
+    for (const loose of strays ? unplaced(frame, also?.size ? new Map([...frame.cameras, ...also]) : frame.cameras) : []) {
       const g = lyingOn(loose, groups);
       if (g) next.set(loose.id, g.id), changed++;
     }
@@ -446,7 +507,13 @@ export function weavePlain(job) {
     // thing by their lines of sight crossing either: what is gathered here stays gathered for
     // the rest of the walk, and half way through a walk the cameras' spots are not yet sure
     // enough to stake that on. The working-out at the end, from nothing, does it.)
-    made = run(job.begin ? { begin: new Map(job.begin), passes: 0, again: 0, same: 0 } : undefined);
+    // A working-out from nothing, in turn, does without the camera spots found from placed lights
+    // (`stand`). Those are for the walk itself, where they get a light placed seconds sooner. On
+    // the eight walks recorded so far they gave the map at the end no light it would not have
+    // had, and on one of them (the one made with the earlier pattern) left two lights more than
+    // 10 cm out, one of them 23, where otherwise none is. (Should the map at the end come out with fewer lights than the walk showed as
+    // placed, the walk's own last map is the one kept: see newscan.js.)
+    made = run(job.begin ? { begin: new Map(job.begin), passes: 0, again: 0, same: 0 } : { stand: 0 });
   } catch (err) {
     trouble = said(err);
     try {
