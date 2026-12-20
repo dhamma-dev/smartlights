@@ -14,7 +14,7 @@ import { makePattern } from './pattern.js';
 import { createTurning } from './turning.js';
 import { createFollower } from './follow.js';
 import { standing } from './place.js';
-import { weavePlain, asLayout } from './weave.js';
+import { weavePlain, asLayout, keepPlaced } from './weave.js';
 import { flatten } from './angle.js';
 
 const HOLD = 130; // milliseconds each step of the pattern is shown
@@ -424,7 +424,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const waited = new Map(); // light -> in how many pictures it has been followed, read, and not placed
   let most = 0; // the most lights placed so far, and when that was reached
   let mostAt = performance.now();
-  const solves = []; // [seconds into the walk, lights placed, milliseconds it took], for the notes
+  const solves = []; // [seconds into the walk, lights placed, milliseconds it took, of them the page's own, how many of the lights were kept from an earlier working-out], for the notes
   const troubles = []; // [seconds into the walk, what went wrong in a working-out], for the notes
   const began = performance.now();
   const painted = new Map(); // light -> when it was first shown on the tree as placed (seconds in); once shown, it stays so
@@ -481,16 +481,19 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
       work(Math.max(4, Math.ceil(follower.pictures / 1000)), false, (ms) => (readied = ms))
         .then(({ made }) => {
           if (!made) return;
+          // A light placed at an earlier working-out and not at this one keeps its place: it has
+          // been shown as placed, on the lights and on the screen (see keepPlaced).
+          made.lights = keepPlaced(map?.lights, made.lights, { wire: made.wire });
           map = made;
           stood = null; // each working-out has its own frame
-          placed = new Set(made.lights.flatMap((l, i) => (l.how === 'seen' ? [i] : [])));
+          placed = new Set(made.lights.flatMap((l, i) => (l.how === 'seen' || l.how === 'kept' ? [i] : [])));
           const halfway = (list) => list.sort((a, b) => a - b)[list.length >> 1] ?? 0;
           const at = [0, 1, 2].map((c) => halfway([...placed].map((i) => made.lights[i].at[c])));
           middle = { at, reach: halfway([...placed].map((i) => Math.hypot(...made.lights[i].at.map((v, c) => v - at[c])))) };
           for (const i of placed) waited.delete(i);
           if (placed.size > most) ((most = placed.size), (mostAt = performance.now()));
           const seconds = Math.round((now - began) / 100) / 10;
-          solves.push([seconds, placed.size, Math.round(performance.now() - now), Math.round(readied)]);
+          solves.push([seconds, placed.size, Math.round(performance.now() - now), Math.round(readied), placed.size - made.seen]);
           // How the camera has read the painted lights and the plain ones since the last look:
           // should the painted ones be read clearly worse, over the walk so far, the paint comes off.
           const kept = painting ? follower.keeping((i) => painted.has(i), checkedAt) : null;
@@ -793,6 +796,11 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const liveSeen = map ? map.lights.filter((l) => l.how === 'seen').length : 0;
   const keptLive = made && map && made !== map && made.seen < liveSeen - 1 ? [made.seen, liveSeen] : null;
   if (keptLive) made = map;
+  // And a light that the walk's map had placed and this last one has not keeps the place it had
+  // there. (`seen` counts those too from here on: they are placed lights like the rest.)
+  if (made && map && made !== map) made = { ...made, lights: keepPlaced(map.lights, made.lights, { wire: made.wire }) };
+  const keptLights = made ? made.lights.flatMap((l, i) => (l.how === 'kept' ? [i] : [])) : []; // for the notes
+  if (made) made = { ...made, seen: made.lights.filter((l) => l.how === 'seen' || l.how === 'kept').length };
   if (!read) {
     try {
       read = follower.read();
@@ -800,13 +808,13 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
       read = null;
     }
   }
-  Object.assign(notes, { read, fellBack, keptLive, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
+  Object.assign(notes, { read, fellBack, keptLive, keptLights, made: made && { seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle } });
   // What the phone saw, for looking into afterwards. It is by far the biggest thing the scan
   // makes (tens of megabytes), so where there is a map, the map is saved first: the page is given
   // `later` to call once that is done. (Until 19 Dec it was put together the moment the map was
   // made, before the map was saved; a page restarted by the phone just then lost both.)
   const hand = () => send(notes, name, handed).catch(() => {});
-  if (replay) console.debug('new scan', JSON.stringify({ read, solves, troubles, fellBack, keptLive, inPaint, plain, paintStopped }));
+  if (replay) console.debug('new scan', JSON.stringify({ read, solves, troubles, fellBack, keptLive, keptLights, inPaint, plain, paintStopped }));
   // (How well the pictures keep time with the pattern is only a sign: where lights were read by
   // their blinking and placed, the pattern was plainly seen, whatever the sign says.)
   const failed = !read || (!(read.fit > 0.3) && !(made?.seen >= Math.min(10, count / 2)))

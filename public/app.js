@@ -517,7 +517,7 @@ async function runPaint(motion) {
     useView(view.id);
     const rest = made.count - made.seen;
     say(`Placed ${made.seen} of ${made.count} lights from a walk of ${Math.round(made.seconds)} seconds` +
-      (rest ? `; the other ${rest} are put on the wire between their neighbours` : '') +
+      (rest === 1 ? '; the other one is put on the wire between its neighbours' : rest ? `; the other ${rest} are put on the wire between their neighbours` : '') +
       `. Saved as "${view.name}", a map of its own.` + (others ? ' The map in use can be changed under Map.' : '') +
       (REPLAY ? '' : rest ? ' On the tree for a moment: green lights were placed, red ones were never seen.' : ' On the tree for a moment: every light green.') +
       // Faster, asked for and not had: said, since the walk will have felt no quicker.
