@@ -11,6 +11,8 @@
 //   - two seconds in which the phone's turning is given wrongly, and two more in which only one
 //     light is seen in each picture: nothing fixes the camera's spot in those pictures, and it
 //     must be left out, not put somewhere absurd;
+//   - the walk ending with the phone held close to two lights not seen before, a few placed ones
+//     in view beside them;
 //   - a sunny afternoon and a walker in a hurry: the tree looked at from six spots for a few
 //     seconds each, the camera swung away in between, and round every bulb four glints of the
 //     sun that take its colour and slide as the camera moves, so that most coloured dots are no
@@ -23,7 +25,7 @@
 
 import { makePattern } from '../public/pattern.js';
 import { createFollower } from '../public/follow.js';
-import { weave, asLayout } from '../public/weave.js';
+import { weave, asLayout, keepPlaced } from '../public/weave.js';
 import { standing } from '../public/place.js';
 
 let seed = 7;
@@ -75,7 +77,7 @@ function colourAt(i, time, sentAt) {
   return shows[i][k % STEPS] > 0 ? 120 : -120;
 }
 
-function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], drowned = [], shakenFrom = -1, shakenTo = -1, looks = 0, sunny = false }) {
+function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], narrow = null, drowned = [], shakenFrom = -1, shakenTo = -1, looks = 0, sunny = false }) {
   const partner = new Map(drowned.flatMap(([a, b]) => [[a, b], [b, a]]));
   const stood = Math.max(0, stillTo - stillFrom);
   seed = 7;
@@ -128,6 +130,7 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stil
     if (!(t >= blindFrom && t < blindTo) && !away) {
       lights.forEach((p, i) => {
         if (onlyThen.includes(i) && !standing) return;
+        if (narrow && standing && !narrow.includes(i) && !onlyThen.includes(i)) return; // (held close: little else is in the picture)
         let colour = colourAt(i, time, sentAt);
         // Blue films stronger than red: a red bulb with a blue one against it comes out blue for
         // most of such steps, or of no colour, and only now and then red.
@@ -214,6 +217,13 @@ for (const [label, options, least, allow = {}] of [
   // too little there for the stand to be worked out on its own: the camera's spots in it come
   // from the placed lights it shows. Without that step the six are not placed at all.)
   ['a walk that ends standing still, every dot having been lost just before, with six lights in view only then', { seconds: 38, blindFrom: 26.5, blindTo: 28, stillFrom: 28, stillTo: 38, onlyThen: [8, 9, 23, 24, 40, 41] }, 59],
+  // (Held close to a light, the camera shows a handful of others and hardly moves: too few to
+  // tie that look to the walk, too little movement to work it out by itself. What it shows for
+  // the first time is placed from the camera's spots as the placed lights in view give them.
+  // Without that the two are not placed at all. From so little movement they are not placed
+  // as well as the rest: hence the allowance. And with seven lights in the picture for ten
+  // seconds, how well the pictures keep time with the pattern is a rougher figure.)
+  ['a walk that ends held close to two lights seen only then, five placed ones in view with them', { seconds: 38, blindFrom: 26.5, blindTo: 28, stillFrom: 28, stillTo: 38, onlyThen: [23, 24], narrow: [20, 21, 22, 25, 26] }, 59, { worst: 8, fit: 0.7 }],
   ['standing still again, with a dot among those seen only then that fits no one place', { seconds: 50, stillFrom: 18, stillTo: 28, onlyThen: [8, 9, 23, 24, 40, 41], misfit: { light: 23, from: 18, to: 28 } }, 59],
   ['one walk, with two seconds of the phone\'s turning given wrongly, and two with one light to a picture', { shakenFrom: 21, shakenTo: 23, thin: { from: 30, to: 32 } }, 57],
   // (With the glints left in the solve, as they were until they were looked for, the lights
@@ -280,10 +290,26 @@ for (const [label, options, least, allow = {}] of [
   const spotOff = spot ? 100 * Math.hypot(...to(spot.at).map((v, j) => v - cameras[job.pictures[k]][j])) : Infinity;
   // No camera may be put somewhere absurd: lines of sight are afterwards drawn from them.
   const worstCam = cams[cams.length - 1];
-  const ok = read.fit > 0.9 && read.lights >= least && placed.length >= least && typical < (allow.typical ?? 0.3) && worst < 5 && cams[cams.length >> 1] < 0.5 && worstCam < 25 && spotOff < (allow.spot ?? 1) && layout.points.length === COUNT && made.joined === made.parts;
+  const ok = read.fit > (allow.fit ?? 0.9) && read.lights >= least && placed.length >= least && typical < (allow.typical ?? 0.3) && worst < (allow.worst ?? 5) && cams[cams.length >> 1] < 0.5 && worstCam < 25 && spotOff < (allow.spot ?? 1) && layout.points.length === COUNT && made.joined === made.parts;
   if (!ok) failed = true;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: codes read for ${read.lights} of ${COUNT} lights (clock fit ${read.fit.toFixed(2)}, ${read.lag} ms), ${placed.length} placed in ${made.parts} part(s), ` +
     `typically ${typical.toFixed(2)} cm off, worst ${worst.toFixed(1)}; camera typically ${cams[cams.length >> 1].toFixed(2)} cm off (worst ${worstCam.toFixed(1)}), one picture's spot ${spotOff.toFixed(2)}; ${job.sightings.length} sightings, ${ms} ms`);
 }
+}
+// A light that an earlier map of the walk had placed and a later one has not keeps its place
+// (keepPlaced): here the later map is the lights themselves, three of them only guessed, and
+// the earlier one the same lights at another size and origin, with one of the three put where
+// the wire to its neighbours could not reach, and two of the others moved 20 cm (lights do come
+// out wrong in a map made during the walk; they must not spoil how the two maps are laid together).
+{
+  const at = (p) => [0.5 * p[0] + 3, 0.5 * p[1] - 1, 0.5 * p[2] + 2];
+  const before = lights.map((p, i) => ({ at: i === 31 ? at([p[0] + 0.3, p[1], p[2]]) : i === 5 || i === 44 ? at([p[0], p[1] + 0.2, p[2]]) : at(p), seen: 9, how: i === 50 ? 'guessed' : 'seen' }));
+  const after = lights.map((p, i) => ({ at: [10, 11, 31, 50].includes(i) ? [0, 0, 0] : p, seen: 9, how: [10, 11, 31, 50].includes(i) ? 'guessed' : 'seen' }));
+  const gaps = lights.slice(1).map((p, i) => Math.hypot(...p.map((v, c) => v - lights[i][c]))).sort((a, b) => a - b);
+  const kept = keepPlaced(before, after, { wire: 1.4 * gaps[gaps.length >> 1] });
+  const off = (i) => 100 * Math.hypot(...kept[i].at.map((v, c) => v - lights[i][c]));
+  const ok = kept[10].how === 'kept' && kept[11].how === 'kept' && off(10) < 0.1 && off(11) < 0.1 && kept[31].how === 'guessed' && kept[50].how === 'guessed' && kept.filter((l) => l.how === 'seen').length === COUNT - 4 && keepPlaced(null, after) === after;
+  if (!ok) failed = true;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} lights placed in an earlier map of the walk and not in a later one keep their place: two kept, ${off(10).toFixed(2)} and ${off(11).toFixed(2)} cm off; one the wire does not allow is ${kept[31].how}, one never placed is ${kept[50].how}`);
 }
 process.exit(failed ? 1 : 0);

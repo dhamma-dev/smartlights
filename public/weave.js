@@ -13,7 +13,8 @@
 //   - a picture whose camera got no spot in all that (after the camera looked away and came
 //     back every dot is a new one, and a few seconds of them are too little to be solved by
 //     themselves) gets one from the placed lights it shows, and so its dots can be told for the
-//     lights they are (during the walk only: see `weavePlain`);
+//     lights they are, and a light it shows for the first time can be placed (during the walk
+//     only: see `weavePlain`);
 //   - a dot that could not be placed by itself, because the camera hardly moved while it was
 //     followed (someone standing in one spot and turning the phone), is taken for the point of
 //     its light that it was seen to lie on; failing that it is placed from what little the
@@ -347,9 +348,14 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   // what it shows are lights already placed, and three lines of sight to places that are known
   // meet at the camera. (Which of a light's points a dot is, the bulb or its image in the
   // window, is not known beforehand: each is tried, and three different lights must agree.) A
-  // spot found so is used for one thing only, to tell which placed point a dot of that picture
-  // lies on: from the next solve on the dot stands for that point, and the picture is solved
-  // with all the rest.
+  // spot found so is used for two things. One is to tell which placed point a dot of that
+  // picture lies on: from the next solve on the dot stands for that point. Where eight or more
+  // dots of a look are told so, the look is solved with all the rest; with fewer it stays a
+  // stretch of its own (see `tie` in place.js), which someone holding the phone close to one
+  // light, waiting for it to be placed, does not move enough to get solved: on one recorded
+  // walk two lights waited 13 and 18 seconds like that, in plain view. So the other use is to
+  // place what such a look shows for the first time, from these spots themselves (below, with
+  // the dots placed from what little the camera moved: it counts for as little).
   // The pictures from before the first one that was solved are left alone. On one recorded walk
   // (its first eleven seconds, a few lights in view) spots were found for them readily, three
   // or four lights agreeing, and with that opening tied in, two lights seen only then came out
@@ -396,6 +402,7 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   };
   let frame = null;
   let groups = null;
+  let spots = null; // the camera spots of the last solve, with those found from placed lights
   let onward = stands; // `stands` with what the last solve showed gathered in: what a later weaving begins from
   for (let pass = 0; pass <= passes; pass++) {
     // Which dots are not fixed things shows best where they are still by themselves, in the
@@ -434,7 +441,8 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
     for (const [id, to] of stands) if (made.lead.has(to) && made.lead.get(to) !== to) next.set(id, made.lead.get(to)), changed++;
     for (const [id, to] of made.lead) if (id !== to && !next.has(id)) next.set(id, to), changed++;
     const also = strays && stand > 0 ? stood(frame, groups) : null;
-    for (const loose of strays ? unplaced(frame, also?.size ? new Map([...frame.cameras, ...also]) : frame.cameras) : []) {
+    spots = also?.size ? new Map([...frame.cameras, ...also]) : frame.cameras;
+    for (const loose of strays ? unplaced(frame, spots) : []) {
       const g = lyingOn(loose, groups);
       if (g) next.set(loose.id, g.id), changed++;
     }
@@ -444,9 +452,11 @@ export function weave(sightings, turning, lightOf, { count, sizeOf = null, near 
   }
   // What is still without a place: placed from the little the camera moved, if it moved enough
   // to tell how far off the dot is at all. Such a point counts for less than one seen properly.
+  // (The lines of sight are those from the cameras' spots in the solve and, during the walk,
+  // from the spots found from placed lights: see `stood`.)
   const wide = options.spread ?? 6;
   const extra = [];
-  for (const loose of strays ? unplaced(frame).sort((a, b) => b.rays.length - a.rays.length) : []) {
+  for (const loose of strays ? unplaced(frame, spots).sort((a, b) => b.rays.length - a.rays.length) : []) {
     const mine = lyingOn(loose, extra);
     if (mine) mine.rays.push(...loose.rays), mine.dots.add(loose.id), (mine.size = Math.max(mine.size, sizeOf?.get(loose.id) ?? 1));
     else if (loose.rays.length >= 3 && widest(loose.rays) >= low) extra.push({ id: loose.id, light: loose.light, rays: [...loose.rays], dots: new Set([loose.id]), size: sizeOf?.get(loose.id) ?? 1, at: meeting(loose.rays) });
@@ -511,8 +521,9 @@ export function weavePlain(job) {
     // (`stand`). Those are for the walk itself, where they get a light placed seconds sooner. On
     // the eight walks recorded so far they gave the map at the end no light it would not have
     // had, and on one of them (the one made with the earlier pattern) left two lights more than
-    // 10 cm out, one of them 23, where otherwise none is. (Should the map at the end come out with fewer lights than the walk showed as
-    // placed, the walk's own last map is the one kept: see newscan.js.)
+    // 10 cm out, one of them 23, where otherwise none is. (A light that the walk's own map had
+    // placed with their help, and the map at the end has not, keeps the place it had: see
+    // keepPlaced. On the ninth walk that was one light, 3 cm from where four other scans put it.)
     made = run(job.begin ? { begin: new Map(job.begin), passes: 0, again: 0, same: 0 } : { stand: 0 });
   } catch (err) {
     trouble = said(err);
@@ -526,9 +537,59 @@ export function weavePlain(job) {
   return { lights: made.lights, cameras: [...made.cameras], seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle, stands: [...made.stands], ...(trouble ? { trouble } : {}) };
 }
 
+// A light the walk has once placed stays placed. The map is worked out again and again as the
+// walk goes on, each time from fewer of its pictures (the walk grows, the time for a working-out
+// does not), and once more from nothing at the end: a light that hangs on a few seconds' view of
+// it can be in one map and missing from the next. On the lights themselves it was shown as
+// placed the first time, and whoever is scanning has moved on: it must not come back as a light
+// still to be found, nor be lost at the end.
+// before, after: the lights of two maps of one walk ([{ at, seen, how }], as weave gives them),
+// the earlier and the later; wire: how far apart neighbours on the string may be, in the later
+// map's units (weave's `wire`). Returns the later map's lights, and each light that only the
+// earlier one had placed is put where it was there, as how: 'kept'. Where that is in the later
+// map is told from the lights both placed: all maps of a walk share the world's directions, so
+// it takes a change of size and a shift, found from all of them but the few that moved most.
+// A place the wire does not allow (further from a placed neighbour than the wire between them
+// is long, and a little) is not kept: the light is left where the later map guessed it.
+export function keepPlaced(before, after, { wire = null, need = 4 } = {}) {
+  if (!before || !after) return after;
+  const placed = (l) => !!l?.at && (l.how === 'seen' || l.how === 'kept');
+  let pairs = [];
+  const lost = [];
+  after.forEach((l, i) => {
+    if (l.how === 'seen') placed(before[i]) && pairs.push([before[i].at, l.at]);
+    else if (placed(before[i])) lost.push(i);
+  });
+  if (!lost.length || pairs.length < need) return after;
+  let fit = lay(pairs);
+  for (let again = 0; again < 2 && fit; again++) {
+    const miss = pairs.map(([from, to]) => far(moved(fit, from), to));
+    const line = 3 * middle(miss);
+    const good = pairs.filter((pair, n) => miss[n] <= line);
+    if (good.length < need || good.length === pairs.length) break;
+    pairs = good;
+    fit = lay(pairs);
+  }
+  if (!fit) return after;
+  const lights = [...after];
+  const give = wire ? (0.3 * wire) / 1.4 : 0; // (the wire is 1.4 of the usual gap: see `choose`)
+  for (const i of lost) {
+    const at = moved(fit, before[i].at);
+    let allowed = true;
+    for (const step of [-1, 1]) {
+      let k = i + step;
+      while (k >= 0 && k < after.length && after[k].how !== 'seen') k += step;
+      if (wire && k >= 0 && k < after.length && far(at, after[k].at) > wire * Math.abs(i - k) + give) allowed = false;
+    }
+    if (allowed) lights[i] = { at, seen: 0, how: 'kept' };
+  }
+  return lights;
+}
+
 // The map as the rest of the app keeps one: x to the right, y up and z towards where the walk
 // began, centred, and scaled so that most lights lie within 1 of the middle.
-// made: what weave or weavePlain gave. Returns { points: [[x, y, z]], sure: [true if seen] }.
+// made: what weave or weavePlain gave. Returns { points: [[x, y, z]], sure: [true if seen, or
+// kept from an earlier map of the walk (keepPlaced)] }.
 export function asLayout(made) {
   const seen = made.lights.filter((l) => l.how === 'seen').map((l) => l.at);
   const centre = [0, 1, 2].map((c) => middle(seen.map((p) => p[c])));
@@ -543,6 +604,6 @@ export function asLayout(made) {
       const p = sub(l.at, centre);
       return [(-z[1] * p[0] + z[0] * p[1]) / size, p[2] / size, (z[0] * p[0] + z[1] * p[1]) / size];
     }),
-    sure: made.lights.map((l) => l.how === 'seen'),
+    sure: made.lights.map((l) => l.how === 'seen' || l.how === 'kept'),
   };
 }
