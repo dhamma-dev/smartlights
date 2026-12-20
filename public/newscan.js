@@ -13,8 +13,8 @@ import { sleep } from './coded.js';
 import { makePattern } from './pattern.js';
 import { createTurning } from './turning.js';
 import { createFollower } from './follow.js';
-import { standing } from './place.js';
-import { weavePlain, asLayout, keepPlaced } from './weave.js';
+import { createBearings } from './bearings.js';
+import { weavePlain, asLayout, keepPlaced, between } from './weave.js';
 import { flatten } from './angle.js';
 
 const HOLD = 130; // milliseconds each step of the pattern is shown
@@ -417,7 +417,8 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   let map = null; // the last working-out of the map
   let placed = new Set(); // the lights placed in it
   let middle = null; // the middle of the placed lights in it, and how far from it they typically are
-  let stood = null; // where the camera last stood in that map, and when
+  const bearings = createBearings({ width: W, height: H, focal }); // where the camera is in that map, picture by picture
+  const spots = [0, 0, 0, 0]; // pictures since there was a map: all, those with the camera's spot found, of them by looking for it, and those with the last spot carried over; for the notes
   let readAt = 0;
   let solving = false;
   let solvedAt = performance.now();
@@ -454,7 +455,8 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     return { made: answer?.lights ? answer : null, read };
   };
   // One picture's dots in; what to draw over it out. Once some lights are placed, the camera's own
-  // spot can be told from the placed ones in view, and then every placed light is drawn where it
+  // spot can be told from the placed ones in view (and is kept track of while the phone is swung
+  // about: see bearings.js), and then every placed light is drawn where it
   // is, in green, followed just now or not: the lights are painted in as the walk goes on. Dots
   // followed that are no placed light are amber (code read, not placed yet) or faint (not read).
   // The lights not placed yet are marked too, where they should be: the map has each of them on
@@ -484,8 +486,8 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
           // A light placed at an earlier working-out and not at this one keeps its place: it has
           // been shown as placed, on the lights and on the screen (see keepPlaced).
           made.lights = keepPlaced(map?.lights, made.lights, { wire: made.wire });
+          bearings.remapped(between(map?.lights, made.lights)); // (each working-out has its own frame)
           map = made;
-          stood = null; // each working-out has its own frame
           placed = new Set(made.lights.flatMap((l, i) => (l.how === 'seen' || l.how === 'kept' ? [i] : [])));
           const halfway = (list) => list.sort((a, b) => a - b)[list.length >> 1] ?? 0;
           const at = [0, 1, 2].map((c) => halfway([...placed].map((i) => made.lights[i].at[c])));
@@ -522,19 +524,12 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     }
     const is = (d) => d.light !== null && placed.has(d.light);
     const points = [];
-    let camera = null;
-    if (map && R) {
-      const known = live.filter(is);
-      const dirs = known.map((d) => {
-        const v = [(d.x - W / 2) / focal, (d.y - H / 2) / focal, 1];
-        const n = Math.hypot(...v);
-        return [0, 3, 6].map((r) => (R[r] * v[0] + R[r + 1] * v[1] + R[r + 2] * v[2]) / n);
-      });
-      camera = standing(known.map((d) => map.lights[d.light].at), dirs);
-      // For a moment after the placed lights are lost from view, the last spot will do.
-      if (camera) stood = { camera, at: now };
-      else if (stood && now - stood.at < 400) camera = stood.camera;
-    }
+    // Where the camera is in the map: told from the placed lights in view, their codes read or
+    // not (bearings.js). What that says each dot is likely to be goes to the follower, which
+    // reads a dot the sooner for it.
+    const camera = map && R ? bearings.picture(time, R, live, map.lights, placed, follower.could) : null;
+    for (const [id, light, others] of camera?.hints ?? []) follower.hint(id, light, others);
+    if (map && R) (spots[0]++, camera?.fresh && spots[1]++, camera?.sought && spots[2]++, camera && !camera.fresh && spots[3]++);
     if (camera) {
       for (const i of placed) {
         const v = map.lights[i].at.map((x, c) => x - camera.at[c]);
@@ -582,7 +577,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
         waited.set(d.light, n);
         if (n > STUCK) stuck++;
       }
-      if (camera && is(d)) continue; // drawn already, where the map has it
+      if (camera && (is(d) || bearings.takenFor(d.id) !== undefined)) continue; // drawn already, where the map has it
       points.push({ x: d.x / W, y: d.y / H, seen: true, state: d.light === null ? 'new' : is(d) ? 'done' : 'more' });
     }
     still = stuck >= 2;
@@ -768,7 +763,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     await player;
     Object.assign(notes, { seconds: Math.round(seconds * 10) / 10, sent, frames, holds, rate: rate && Math.round(rate * 10) / 10, ...sensors.stop() });
   }
-  Object.assign(notes, { solves, troubles, painted: [...painted], readings, paintStopped });
+  Object.assign(notes, { solves, troubles, painted: [...painted], readings, paintStopped, spots, hinted: [follower.tracks.filter((tr) => tr.parts?.hinted).length, follower.tracks.filter((tr) => tr.parts).length] });
   if (stopped) {
     solver.close();
     // Cancelled or broken off: no map is kept. What the phone saw is still handed over if the walk
@@ -814,7 +809,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   // `later` to call once that is done. (Until 19 Dec it was put together the moment the map was
   // made, before the map was saved; a page restarted by the phone just then lost both.)
   const hand = () => send(notes, name, handed).catch(() => {});
-  if (replay) console.debug('new scan', JSON.stringify({ read, solves, troubles, fellBack, keptLive, keptLights, inPaint, plain, paintStopped }));
+  if (replay) console.debug('new scan', JSON.stringify({ read, solves, troubles, fellBack, keptLive, keptLights, inPaint, plain, paintStopped, spots, hinted: notes.hinted }));
   // (How well the pictures keep time with the pattern is only a sign: where lights were read by
   // their blinking and placed, the pattern was plainly seen, whatever the sign says.)
   const failed = !read || (!(read.fit > 0.3) && !(made?.seen >= Math.min(10, count / 2)))

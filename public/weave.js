@@ -537,6 +537,36 @@ export function weavePlain(job) {
   return { lights: made.lights, cameras: [...made.cameras], seen: made.seen, parts: made.parts, joined: made.joined, wire: made.wire, angle: made.angle, stands: [...made.stands], ...(trouble ? { trouble } : {}) };
 }
 
+// The change of size and the shift that lay each pair's first point on its second, found from
+// all the pairs but the few that fit worst; null if fewer than `need` pairs are left to go by.
+function laid(pairs, need) {
+  if (pairs.length < need) return null;
+  let fit = lay(pairs);
+  for (let again = 0; again < 2 && fit; again++) {
+    const miss = pairs.map(([from, to]) => far(moved(fit, from), to));
+    const line = 3 * middle(miss);
+    const good = pairs.filter((pair, n) => miss[n] <= line);
+    if (good.length < need || good.length === pairs.length) break;
+    pairs = good;
+    fit = lay(pairs);
+  }
+  return fit;
+}
+
+// Where a place in one map of a walk is in another map of it. Every map of a walk has its own
+// origin and its own size, and all share the world's directions: so it takes a change of size
+// and a shift, told from the lights both maps have placed.
+// before, after: the lights of the two maps ([{ at, seen, how }], as weave gives them). Returns
+// what takes a place [x, y, z] of the first into the second, or null if they share too few lights.
+export function between(before, after, { need = 4 } = {}) {
+  if (!before || !after) return null;
+  const placed = (l) => !!l?.at && (l.how === 'seen' || l.how === 'kept');
+  const pairs = [];
+  after.forEach((l, i) => l.how === 'seen' && placed(before[i]) && pairs.push([before[i].at, l.at]));
+  const fit = laid(pairs, need);
+  return fit && ((at) => moved(fit, at));
+}
+
 // A light the walk has once placed stays placed. The map is worked out again and again as the
 // walk goes on, each time from fewer of its pictures (the walk grows, the time for a working-out
 // does not), and once more from nothing at the end: a light that hangs on a few seconds' view of
@@ -554,22 +584,14 @@ export function weavePlain(job) {
 export function keepPlaced(before, after, { wire = null, need = 4 } = {}) {
   if (!before || !after) return after;
   const placed = (l) => !!l?.at && (l.how === 'seen' || l.how === 'kept');
-  let pairs = [];
+  const pairs = [];
   const lost = [];
   after.forEach((l, i) => {
     if (l.how === 'seen') placed(before[i]) && pairs.push([before[i].at, l.at]);
     else if (placed(before[i])) lost.push(i);
   });
-  if (!lost.length || pairs.length < need) return after;
-  let fit = lay(pairs);
-  for (let again = 0; again < 2 && fit; again++) {
-    const miss = pairs.map(([from, to]) => far(moved(fit, from), to));
-    const line = 3 * middle(miss);
-    const good = pairs.filter((pair, n) => miss[n] <= line);
-    if (good.length < need || good.length === pairs.length) break;
-    pairs = good;
-    fit = lay(pairs);
-  }
+  if (!lost.length) return after;
+  const fit = laid(pairs, need);
   if (!fit) return after;
   const lights = [...after];
   const give = wire ? (0.3 * wire) / 1.4 : 0; // (the wire is 1.4 of the usual gap: see `choose`)

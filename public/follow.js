@@ -49,6 +49,8 @@ const WRONG = -3;
 const NEED = 5; // how much must speak for a light: ten steps' worth, a second and a bit
 const CLEAR = 4; // and by how much it must beat the next light
 const PARTS = 8; // at most this many lights in the life of one dot
+const HINTED = 5; // steps of its light's colours a dot must have shown to be read on a hint (see `hint`)
+const BEATEN = 2; // and in this many more steps than that light must every other likely light be ruled out
 
 // code: which pattern the lights are blinking (pattern.js). The first walks were filmed with
 // 'paired', and a recording that does not say is one of those.
@@ -88,7 +90,8 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
 
   // A picture: when, the camera's turning then (or null), and the dots found in it, each
   // [x, y, size, colour, strength] as the finder gives them. Returns the dots now being
-  // followed in it: [{ id, x, y, light }] (light is null until its code has been read).
+  // followed in it: [{ id, x, y, light, hinted }] (light is null until its code has been read;
+  // hinted is true if it was read only on a hint: see `hint`).
   function picture(time, turning, dots) {
     const j = times.length;
     times.push(time);
@@ -168,8 +171,12 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
       live.push(tr);
     }
     live = live.filter((tr) => j - tr.last <= (tr.obs.length >= 6 * per ? LOST : 3) * per);
-    return live.filter((tr) => tr.last === j).map((tr) => ({ id: tr.id, x: tr.p[0], y: tr.p[1], light: tr.light }));
+    return live.filter((tr) => tr.last === j).map((tr) => ({ id: tr.id, x: tr.p[0], y: tr.p[1], light: tr.light, hinted: tr.light !== null && !!tr.parts?.hinted }));
   }
+
+  // From what share of the way through a step to what share the pictures show it plainly (see
+  // SETTLED), for steps `long` milliseconds long at a pace of `pace`.
+  const plain = (pace, long) => (pace < QUICK ? [Math.max(SETTLED, SETTLED_MS / long), Math.min(UNTIL, 1 - UNTIL_MS / long)] : [SETTLED, UNTIL]);
 
   // Sets the pattern's clock by the pictures: how long after a step is sent do they show it?
   function setClock() {
@@ -192,7 +199,7 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
         const long = to - from;
         stepOf[j] = times[j] >= from ? sent[s][0] : -1;
         through[j] = (times[j] - from) / long;
-        const [lo, hi] = pace < QUICK ? [Math.max(SETTLED, SETTLED_MS / long), Math.min(UNTIL, 1 - UNTIL_MS / long)] : [SETTLED, UNTIL];
+        const [lo, hi] = plain(pace, long);
         clean[j] = stepOf[j] >= 0 && through[j] > lo && through[j] < hi ? 1 : 0;
       }
     };
@@ -225,6 +232,87 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
 
   // What colour a light shows at a step: +1 red, -1 blue.
   const shown = (light, k) => patterns[light][k % steps];
+  // Which step a picture taken at `time` shows (counted from the start of the walk), by the clock
+  // as last set; null while the lights are changing from one step to the next, or if that cannot
+  // be said yet. (For whoever must know what a light is showing in the picture just taken, before
+  // the clock is next set.)
+  function showing(time) {
+    if (!clock || !sent.length) return null;
+    let s = sent.length - 1;
+    while (s > 0 && sent[s][1] + clock.lag > time) s--;
+    const from = sent[s][1] + clock.lag;
+    if (time < from) return null;
+    const long = s + 1 < sent.length ? sent[s + 1][1] - sent[s][1] : clock.pace < QUICK ? clock.pace : hold;
+    const through = (time - from) / long;
+    const [lo, hi] = plain(clock.pace, long);
+    return through > lo && through < hi ? sent[s][0] : null;
+  }
+
+  // What a followed dot has shown of late, step by step: [[step, +1 red or -1 blue]], the newest
+  // first, from the pictures that show their step plainly (a step in which the dot was as often
+  // the one colour as the other is left out). Kept until the dot is seen again.
+  const LATELY = 16; // steps
+  function lately(tr) {
+    if (tr.lately && tr.lately.upTo === tr.obs.length && tr.lately.lag === clock?.lag) return tr.lately.list;
+    const list = [];
+    let at = null; // the step being counted, and how often the dot was red and blue in it
+    let net = 0;
+    for (let n = tr.obs.length - 1; n >= 0 && list.length < LATELY; n--) {
+      const [j, , , sign] = tr.obs[n];
+      const k = clock && j < clock.step.length ? (clock.clean[j] ? clock.step[j] : null) : showing(times[j]);
+      if (k === null || k < 0) continue;
+      if (k !== at) {
+        if (at !== null && net) list.push([at, net > 0 ? 1 : -1]);
+        at = k;
+        net = 0;
+      }
+      net += sign;
+    }
+    if (at !== null && net && list.length < LATELY) list.push([at, net > 0 ? 1 : -1]);
+    tr.lately = { upTo: tr.obs.length, lag: clock?.lag, list };
+    return list;
+  }
+  // Whether a followed dot could be a given light, going by its colours of late: false if it
+  // has shown the other colour than that light in more steps than a light's own dot ever does
+  // (one in six, and never in fewer than six). A dot's own light is next to never ruled out; any
+  // other light is ruled out by half the steps there are to go by, one after the other.
+  // `fits` gives the count itself: { steps, against }.
+  function fits(id, light) {
+    const list = clock ? lately(tracks[id]) : [];
+    const p = patterns[light];
+    let against = 0;
+    for (const [k, sign] of list) if (p[k % steps] !== sign) against++;
+    return { steps: list.length, against };
+  }
+  const could = (id, light) => {
+    const { steps: told, against } = fits(id, light);
+    return against <= Math.floor(told / 6);
+  };
+
+  // A hint: this dot is likely `light` (where it lies in the picture says so: see bearings.js),
+  // and if not that, then one of `others`. To tell a light from all hundred by its blinking takes
+  // ten steps of the pattern and more; to tell it from the handful it could be takes few. So a
+  // dot with a hint, which the reading proper has nothing to say about yet, is read as that light
+  // once it has shown the light's colours for HINTED steps (with no more against than its own dot
+  // would show) and each of the others is ruled out by BEATEN steps more. light: null withdraws
+  // the hint.
+  function hint(id, light, others = []) {
+    const tr = tracks[id];
+    if (!tr) return;
+    const had = tr.hint;
+    if (light === null) tr.hint = null;
+    else if (!had || had.light !== light || had.others.length !== others.length || had.others.some((o, n) => o !== others[n])) tr.hint = { light, others };
+    if (tr.hint !== had) tr.settled = false; // (to be read again)
+  }
+  function hinted(tr) {
+    const { light, others } = tr.hint;
+    const mine = fits(tr.id, light);
+    if (mine.steps < HINTED || mine.against > Math.floor(mine.steps / 6)) return null;
+    for (const other of others) if (fits(tr.id, other).against < mine.against + BEATEN) return null;
+    const parts = [{ light, from: -Infinity, to: Infinity }];
+    parts.hinted = true;
+    return parts;
+  }
   // What a followed dot showed at each step it was seen in: Map step -> 'R', 'B' or '?'.
   function statesOf(tr) {
     const { step: stepOf, clean } = clock;
@@ -316,8 +404,11 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
         const lasted = times[tr.obs[tr.obs.length - 1][0]] - times[tr.obs[0][0]];
         const over = now - tr.last > LOST * per;
         if (lasted >= (clock.pace < QUICK ? 7.7 * clock.pace : READ_AFTER)) {
-          tr.parts = readOne(tr);
+          tr.parts = readOne(tr) ?? (tr.hint ? hinted(tr) : null);
           tr.light = tr.parts ? tr.parts[tr.parts.length - 1].light : null; // the light it is now
+        } else if (tr.hint) {
+          tr.parts = hinted(tr);
+          tr.light = tr.parts ? tr.parts[0].light : null;
         } else if (!over) continue;
         tr.settled = over;
       }
@@ -427,7 +518,7 @@ export function createFollower({ width, height, focal, count, hold = 130, code =
   }
 
   return {
-    step, picture, read, sightings, keeping,
+    step, picture, read, sightings, keeping, showing, shown, fits, could, hint,
     get pictures() {
       return times.length;
     },
