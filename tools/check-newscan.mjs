@@ -210,6 +210,10 @@ for (const [label, options, least, allow = {}] of [
   ['the same, with three seconds in the middle when every dot is lost', { blindFrom: 19, blindTo: 22 }, 57],
   ['the same, standing still for ten seconds, with six lights in view only then', { seconds: 50, stillFrom: 18, stillTo: 28, onlyThen: [8, 9, 23, 24, 40, 41] }, 59],
   ['the same, with four pairs of bulbs where red beside blue films blue', { drowned: unlike }, 59],
+  // (No picture of that last stand shows a point that was followed into it, and the camera moves
+  // too little there for the stand to be worked out on its own: the camera's spots in it come
+  // from the placed lights it shows. Without that step the six are not placed at all.)
+  ['a walk that ends standing still, every dot having been lost just before, with six lights in view only then', { seconds: 38, blindFrom: 26.5, blindTo: 28, stillFrom: 28, stillTo: 38, onlyThen: [8, 9, 23, 24, 40, 41] }, 59],
   ['standing still again, with a dot among those seen only then that fits no one place', { seconds: 50, stillFrom: 18, stillTo: 28, onlyThen: [8, 9, 23, 24, 40, 41], misfit: { light: 23, from: 18, to: 28 } }, 59],
   ['one walk, with two seconds of the phone\'s turning given wrongly, and two with one light to a picture', { shakenFrom: 21, shakenTo: 23, thin: { from: 30, to: 32 } }, 57],
   // (With the glints left in the solve, as they were until they were looked for, the lights

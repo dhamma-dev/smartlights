@@ -87,6 +87,9 @@ const CAMERA_LAG = 30; // milliseconds the pictures run behind the motion readin
 // later), and the codes of the dots being followed are read this often.
 const SOLVE_EVERY = 700;
 const READ_EVERY = 250;
+// Once this share of the lights is placed, the rest are marked on screen where they should be
+// (before that, most of them are simply lights the walk has not come to yet).
+const MARK_FROM = 0.6;
 const STUCK = 150; // pictures (five seconds, at thirty a second) a light may be followed, read and still not placed before the walker is told
 // Which pattern the lights blink (pattern.js). ?paired in the page's address brings back the one
 // the first walks were made with, should the new one ever need comparing with it.
@@ -413,6 +416,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const solver = createSolver();
   let map = null; // the last working-out of the map
   let placed = new Set(); // the lights placed in it
+  let middle = null; // the middle of the placed lights in it, and how far from it they typically are
   let stood = null; // where the camera last stood in that map, and when
   let readAt = 0;
   let solving = false;
@@ -453,6 +457,13 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   // spot can be told from the placed ones in view, and then every placed light is drawn where it
   // is, in green, followed just now or not: the lights are painted in as the walk goes on. Dots
   // followed that are no placed light are amber (code read, not placed yet) or faint (not read).
+  // The lights not placed yet are marked too, where they should be: the map has each of them on
+  // the wire between its placed neighbours already, which is right to within half the gap between
+  // two lights or so, and near enough to show where to look. One that is in the picture is a blue
+  // ring about as wide as that doubt (`r`, as a share of the picture's width; `far` if it lies on
+  // the other side of the lights from the camera, where it cannot be seen from here); one that is
+  // not is an arrow at the picture's edge, pointing to it (`off`: the angle, clockwise from the
+  // right), one arrow for each direction.
   const feed = (time, dots) => {
     const R = lab ? lab.turning() : turning.at(time - CAMERA_LAG);
     const live = follower.picture(time, R, dots);
@@ -473,6 +484,9 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
           map = made;
           stood = null; // each working-out has its own frame
           placed = new Set(made.lights.flatMap((l, i) => (l.how === 'seen' ? [i] : [])));
+          const halfway = (list) => list.sort((a, b) => a - b)[list.length >> 1] ?? 0;
+          const at = [0, 1, 2].map((c) => halfway([...placed].map((i) => made.lights[i].at[c])));
+          middle = { at, reach: halfway([...placed].map((i) => Math.hypot(...made.lights[i].at.map((v, c) => v - at[c])))) };
           for (const i of placed) waited.delete(i);
           if (placed.size > most) ((most = placed.size), (mostAt = performance.now()));
           const seconds = Math.round((now - began) / 100) / 10;
@@ -527,6 +541,33 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
         const y = ((focal * p[1]) / p[2] + H / 2) / H;
         if (x > 0 && x < 1 && y > 0 && y < 1) points.push({ x, y, seen: true, state: 'done' });
       }
+      const towards = middle ? camera.at.map((v, c) => v - middle.at[c]) : null;
+      const range = towards ? Math.hypot(...towards) || 1 : 1;
+      const arrows = new Set();
+      for (let i = 0; i < count && middle && placed.size > MARK_FROM * count; i++) {
+        const l = map.lights[i];
+        if (placed.has(i) || !l?.at) continue;
+        const v = l.at.map((x, c) => x - camera.at[c]);
+        const p = [0, 1, 2].map((c) => R[c] * v[0] + R[c + 3] * v[1] + R[c + 6] * v[2]);
+        const x = p[2] > 0.05 ? ((focal * p[0]) / p[2] + W / 2) / W : -1;
+        const y = p[2] > 0.05 ? ((focal * p[1]) / p[2] + H / 2) / H : -1;
+        if (x > 0 && x < 1 && y > 0 && y < 1) {
+          // Half the way to a neighbour on the wire, as it looks from here.
+          const beside = map.lights[i + 1]?.at ?? map.lights[i - 1]?.at;
+          const gap = (beside && Math.hypot(...beside.map((n, c) => n - l.at[c]))) || 0.1;
+          const depth = l.at.reduce((sum, n, c) => sum + (n - middle.at[c]) * towards[c], 0) / range;
+          points.push({ x, y, r: (focal * 0.5 * gap) / p[2] / W, seen: false, state: 'missing', far: depth < -0.25 * middle.reach });
+        } else {
+          // (Behind the camera, the way to turn is the way it lies sideways.)
+          const [dx, dy] = p[2] > 0.05 ? [(x - 0.5) * W, (y - 0.5) * H] : [p[0], p[1]];
+          const angle = Math.atan2(dy, dx);
+          const sector = Math.round(angle / (Math.PI / 6));
+          if (arrows.has(sector)) continue;
+          arrows.add(sector);
+          const reach = Math.min(0.46 * W / Math.abs(Math.cos(angle) || 1e-9), 0.46 * H / Math.abs(Math.sin(angle) || 1e-9));
+          points.push({ x: 0.5 + (reach * Math.cos(angle)) / W, y: 0.5 + (reach * Math.sin(angle)) / H, off: angle, seen: false, state: 'missing' });
+        }
+      }
     }
     // A light is placed only once it has been seen from two spots some way apart. Someone who
     // stands in one place and turns the phone gets lights that are read and stay amber: once a
@@ -550,8 +591,8 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const slow = (seconds) => (!fast ? null : !fast.ok ? 'the camera would not be set to 60 pictures a second' : seconds > 4 && hold >= 110 ? `only ${rate ? Math.round(rate) : 'half the'} pictures a second are coming` : null);
   // (Where only the middle of the camera's picture is looked at, the marks are put where they
   // belong in the whole of it, which is what the screen shows.)
-  const onScreen = (points) => (crop ? points.map((p) => ({ ...p, x: (crop.sx + p.x * crop.sw) / crop.of[0], y: (crop.sy + p.y * crop.sh) / crop.of[1] })) : points);
-  const show = (points, seconds) => onProgress({ points: onScreen(points), placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, onTree: painting && !replay, quick: hold < 110, slow: slow(seconds) });
+  const onScreen = (points) => (crop ? points.map((p) => ({ ...p, x: (crop.sx + p.x * crop.sw) / crop.of[0], y: (crop.sy + p.y * crop.sh) / crop.of[1], ...(p.r ? { r: (p.r * crop.sw) / crop.of[0] } : {}) })) : points);
+  const show = (points, seconds) => onProgress({ points: onScreen(points), placed: placed.size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, marks: placed.size > MARK_FROM * count && placed.size < count, onTree: painting && !replay, quick: hold < 110, slow: slow(seconds) });
   const SAY = 'Move steadily round the lights, as far round as you can get, keeping them in the picture. On the tree, a light blinks red and green once it is placed, a couple of seconds after the camera has a clear view of it, and red and blue until then. When everything in view is green, move on; keep stepping sideways rather than turning on the spot.';
   // A step of the pattern as it is sent: the placed lights with their blue shown as green.
   const [paintGreen, paintBlue] = PAINT ? [Math.round(255 * PAINT.green), Math.round(255 * PAINT.blue)] : [0, 0];

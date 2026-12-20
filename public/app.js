@@ -161,7 +161,27 @@ function drawOverlay() {
     octx.beginPath();
     // During a scan the marks differ in shape as well as colour, to be told apart at arm's
     // length: a solid green spot is mapped, a bold amber ring is recognised but wants another
-    // angle, a small faint ring is not yet recognised.
+    // angle, a small faint ring is not yet recognised. A light not placed yet is marked where
+    // it should be: a wide blue ring (dashed if it lies on the far side of the lights, out of
+    // sight from here), or, when that is out of the picture, a blue arrow at the edge.
+    if (p.state === 'missing') {
+      const [x, y] = [p.x * w, p.y * h];
+      octx.strokeStyle = octx.fillStyle = 'rgba(90,170,255,0.95)';
+      if (p.off !== undefined) {
+        const [c, s] = [Math.cos(p.off), Math.sin(p.off)];
+        octx.moveTo(x + 9 * c, y + 9 * s);
+        octx.lineTo(x - 6 * c - 7 * s, y - 6 * s + 7 * c);
+        octx.lineTo(x - 6 * c + 7 * s, y - 6 * s - 7 * c);
+        octx.fill();
+      } else {
+        octx.lineWidth = 2;
+        octx.setLineDash(p.far ? [5, 5] : []);
+        octx.arc(x, y, Math.min(40, Math.max(10, p.r * w)), 0, Math.PI * 2);
+        octx.stroke();
+        octx.setLineDash([]);
+      }
+      continue;
+    }
     if (p.state === 'done' && !many) {
       octx.arc(p.x * w, p.y * h, 5, 0, Math.PI * 2);
       octx.fillStyle = 'rgba(70,235,110,0.95)';
@@ -462,13 +482,21 @@ async function runPaint(motion) {
         state.preview = now.points;
         $('#progress').value = now.placed / state.count;
         // What to do next, said afresh whenever it changes.
-        const advice = now.still ? 'still' : now.quiet > 12 && now.placed > 0.6 * state.count ? 'quiet' : 'walk';
+        // (Once most lights are placed, the rest are marked on screen where they should be, and
+        // the walker is told what stopping now would give: a light not placed is put midway
+        // between its neighbours on the wire, which on the walks recorded so far was typically
+        // half the distance between two lights from where it really was.)
+        const late = now.marks;
+        const advice = now.still ? 'still' : late ? (now.quiet > 12 ? 'quiet' : 'rest') : 'walk';
         if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1] || now.slow !== shownPlaced[2]) {
           shownPlaced = [now.placed, advice, now.slow];
           const todo = now.onTree ? 'still blinking blue on the tree' : 'not green on screen';
+          const left = state.count - now.placed;
+          const rest = `Blue rings on screen show where the other ${left === 1 ? 'one' : left} should be (dashed: round the back). Go after ${left === 1 ? 'it' : 'them'}, or tap Finish: ${left === 1 ? 'it is' : 'they are'} then put midway between ${left === 1 ? 'its' : 'their'} neighbours on the wire, about half a light's spacing off.`;
           say(`${now.placed} of ${state.count} lights placed. ` + {
             still: 'Some lights here have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
-            quiet: `No new one for a while. If the ones ${todo} cannot be reached, tap Finish: they are put between their neighbours.`,
+            quiet: `No new one for a while. ${rest}`,
+            rest,
             walk: `Go after the ones ${todo}: each takes ${now.quick ? 'a second or so' : 'a couple of seconds'} in clear view. When all in view are done, move on round; then tap Finish.`,
           }[advice] + (now.slow ? ` (Faster is not in use: ${now.slow}.)` : ''));
         }
