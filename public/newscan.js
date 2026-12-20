@@ -259,6 +259,9 @@ function patternFor(count, code) {
   }
   return { bits: places, steps: frames };
 }
+// The pattern as the scan shows it and what the scan takes the camera to be, for whatever films
+// the lights without a phone (the simulator's bench, sim-bench.js).
+export const scanSetup = (count) => ({ code: CODE, hold: HOLD, focal: FOCAL, lag: CAMERA_LAG, ...patternFor(count, CODE) });
 
 // What is known of the camera in use: its name, what it is set to, and what could be set.
 async function cameraNotes(video) {

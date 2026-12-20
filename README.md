@@ -74,3 +74,19 @@ WLED=192.168.1.83 node server.js
 ```
 
 Without `WLED` it runs with simulated lights: `http://localhost:8080/sim` shows them, `http://localhost:8080/lab` is the phone app pointed at them.
+
+## Try the scan on simulated scenes
+
+With simulated lights, the simulator can film a walk round any of its scenes as a phone would, for the new scan to be tried on with the true place of every light known. Open
+
+```
+http://localhost:8080/sim?bench=tree,hooks,stairs
+```
+
+(any of the simulator's scenes, by the names in `public/scenes.js`; `&seconds=150` sets the length of the walk, `&room=3.5` a lit room, `&walk=spot` a phone held in one place and turned over the lights). Each walk is filmed a picture at a time on a clock of its own, a good deal faster than it would take to walk, and saved under `recordings/` like a phone's. Then
+
+```
+node tools/bench.mjs recordings/*.json
+```
+
+goes through each as the phone would have and says how many lights were placed, how soon, and how far each ended up from where it really is. (From one spot nothing can be placed: the scan then keeps the lights flat, as seen from there, and that is marked in degrees.)

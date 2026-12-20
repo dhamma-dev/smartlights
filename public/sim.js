@@ -730,7 +730,7 @@ function draw() {
   const glowColor = glowGeom.attributes.color;
   let pinned = 0;
   lights.n = 0;
-  const look = sceneLook ? { ...LOOK, ...sceneLook } : LOOK;
+  const look = sceneLook || benchLook ? { ...LOOK, ...sceneLook, ...benchLook } : LOOK;
   const halo = real() ? look.halo : 1;
   const girth = real() || sceneLook ? look.size / 0.018 : 1;
   const off = sceneLook?.off === undefined ? OFF_COLOR : OFF_SCENE.set(sceneLook.off);
@@ -887,10 +887,13 @@ window.simStats = () => {
   return out;
 };
 
+let benchSize = false; // the bench (below) has set the picture's size: the window's is not followed
+let benchLook = null; // and how the bulbs are drawn for it, where that differs
+const benchRay = new THREE.Raycaster(undefined, undefined, 0.05);
 new ResizeObserver(() => {
   const w = wrap.clientWidth;
   const h = wrap.clientHeight;
-  if (!w || !h) return;
+  if (!w || !h || benchSize) return;
   renderer.setSize(w, h, false);
   eye?.setSize(canvas.width, canvas.height);
   camera.aspect = w / h;
@@ -1092,4 +1095,82 @@ events.addEventListener('frame', (e) => {
   frame = next;
 });
 
-enter();
+// ?bench in the address: the scan bench (sim-bench.js) takes the simulator over. It films walks
+// round the scenes one picture at a time, on a clock of its own, so that nothing depends on how
+// fast this window happens to be drawn (in a window that is not on screen, hardly at all).
+if (new URLSearchParams(location.search).has('bench')) {
+  renderer.setAnimationLoop(null);
+  const { runBench } = await import('./sim-bench.js');
+  runBench({
+    scenes: SCENES,
+    canvas,
+    gl: renderer.getContext(),
+    say: (text) => (summary.textContent = text),
+    // A scene, with its strings left to fall until they rest (`most` seconds of falling at most).
+    async enter(key, most = 60) {
+      sceneKey = key;
+      sceneSelect.value = key;
+      await enter();
+      let steps = 0;
+      for (calm = 0; calm < REST && steps < most * 60; steps++) {
+        for (let s = 0; s < SUBSTEPS; s++) step();
+        let far = 0;
+        for (const node of nodes) if (!node.pinned) far = Math.max(far, node.p.distanceToSquared(node.q));
+        calm = far < STILL * STILL ? calm + 1 : 0;
+      }
+      return { count, strings: [...sizes], outdoor: !hasWall, fell: steps / 60, resting: calm >= REST, lights: window.simLights() };
+    },
+    // The picture's size in pixels, the camera's upright field of view in degrees, how lit the
+    // room is, how the bulbs are drawn where that differs (as LOOK), and the phone's kind of
+    // picture. The clips that hold the strings up are marks for whoever hangs them, not things in
+    // the room, and are left out. False where the graphics card cannot give such a picture.
+    picture(w, h, fov, room = 1, look = null) {
+      if (!eye) return false;
+      benchSize = true;
+      benchLook = look;
+      if (string.children[3]) string.children[3].visible = false;
+      renderer.setPixelRatio(1);
+      renderer.setSize(w, h, false);
+      eye.setSize(canvas.width, canvas.height);
+      Object.assign(canvas.style, { width: 'auto', height: '100%', aspectRatio: `${w} / ${h}`, margin: '0 auto' });
+      camera.aspect = w / h;
+      camera.fov = fov;
+      camera.updateProjectionMatrix();
+      picture = 'phone';
+      eye.settings.phone = true;
+      roomLight = room;
+      setEnv(SCENES[sceneKey].env);
+      return true;
+    },
+    // One picture: the camera at `pos`, looking at `target`, tilted by `roll` (radians); the
+    // lights showing `colours` (3 bytes each); `dt` seconds after the picture before.
+    shot(pos, target, roll, colours, dt) {
+      camera.position.fromArray(pos);
+      camera.up.set(0, 1, 0);
+      camera.lookAt(target[0], target[1], target[2]);
+      if (roll) camera.rotateZ(roll);
+      camera.updateMatrixWorld();
+      frame = colours;
+      sinceDraw = dt;
+      draw();
+    },
+    turning: window.simCamera.turning,
+    // Whether something solid stands between the camera and a point of the room. (Needles are
+    // not counted, nor anything that can be seen through.)
+    hidden(p) {
+      benchRay.ray.origin.copy(camera.position);
+      benchRay.ray.direction.set(p[0], p[1], p[2]).sub(camera.position);
+      benchRay.far = benchRay.ray.direction.length() - 0.03;
+      benchRay.ray.direction.normalize();
+      for (const mesh of props.children) if (mesh.isMesh && !mesh.material.transparent && benchRay.intersectObject(mesh, false).length) return true;
+      return false;
+    },
+    // Where a point of the room falls in the picture, in pixels; null behind the camera.
+    seen(p, out = new THREE.Vector3()) {
+      out.set(p[0], p[1], p[2]).applyMatrix4(camera.matrixWorldInverse);
+      if (out.z > -0.05) return null;
+      out.applyMatrix4(camera.projectionMatrix);
+      return [(out.x + 1) * 0.5 * canvas.width, (1 - out.y) * 0.5 * canvas.height];
+    },
+  });
+} else enter();
