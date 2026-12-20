@@ -38,17 +38,14 @@
     <section class="tab" data-for="calibrate">
       <div class="row">
         <button id="btn-camera" class="primary">Start camera</button>
-        <button id="btn-calibrate" class="primary" disabled>Calibrate</button>
-        <button id="btn-scan" disabled title="Walk around the lights with the camera to map them in 3D">Scan in 3D</button>
-        <button id="btn-capture" hidden disabled title="Photograph the room from all round, using the mapped lights to know where the camera is, for building a 3D picture of it">Capture room</button>
-        <button id="btn-paint" disabled title="The new scan: move steadily round the lights while they blink red and blue. Each blinks red and green instead, on the tree itself, a couple of seconds after the camera has a clear view of it, and is marked green on screen. It uses the phone's motion readings, and saves as a map of its own.">New scan</button>
+        <button id="btn-paint" class="primary" disabled title="The new scan: move steadily round the lights while they blink red and blue. Each blinks red and green instead, on the tree itself, a couple of seconds after the camera has a clear view of it, and is marked green on screen. It uses the phone's motion readings, and saves as a map of its own.">New scan</button>
         <button id="btn-quick" hidden title="For the new scan: the camera takes 60 pictures a second and the lights blink half as fast again, so a light is read in a second or so, not two. Leave it off if flashing lights trouble anyone who can see them.">Faster</button>
+        <button id="btn-capture" hidden disabled title="Photograph the room from all round, using the mapped lights to know where the camera is, for building a 3D picture of it">Capture room</button>
         <button id="btn-finish" class="primary" hidden>Finish</button>
         <button id="btn-cancel" hidden>Cancel</button>
-        <select id="save-as" aria-label="Where to save this calibration"></select>
       </div>
       <progress id="progress" value="0" max="1"></progress>
-      <p id="status">The lights flicker red and blue for a few seconds while the camera watches. Keep the phone still until it finishes. Calibrate from each spot you want to view the lights from; each is saved as its own viewpoint with its own picture. Or tap Scan in 3D and walk slowly around the lights: one pass maps them in 3D.</p>
+      <p id="status">Start the camera, then tap New scan and move steadily round the lights while they blink red and blue. Each turns green, on the lights themselves and on screen, once it has been placed. Tap Finish when the ones you can get to are green: the scan is saved as a map of its own, and never takes the place of another. Even a step or two to the side is enough for a map in 3D; from one spot the lights are kept flat, as seen from there.</p>
     </section>
 
     <section class="tab" data-for="draw">

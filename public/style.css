@@ -99,7 +99,6 @@ body.busy:not(.lab) .tab[data-for=calibrate] { position: fixed; z-index: 11; lef
   background: linear-gradient(transparent, rgba(0, 0, 0, 0.78) 45%); }
 body.busy:not(.lab) .tab[data-for=calibrate] .row { justify-content: center; }
 body.busy:not(.lab) .tab[data-for=calibrate] .row button { padding: 12px 26px; font-size: 16px; border-radius: 999px; }
-body.busy:not(.lab) #save-as { display: none; }
 body.busy:not(.lab) #status { color: #fff; text-align: center; font-size: 16px; text-shadow: 0 1px 3px #000; }
 
 /* The Morph screen (morph-ui.js): the map of patterns, and the dials. */

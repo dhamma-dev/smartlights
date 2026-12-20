@@ -17,6 +17,9 @@
 //     seconds each, the camera swung away in between, and round every bulb four glints of the
 //     sun that take its colour and slide as the camera moves, so that most coloured dots are no
 //     fixed thing at all.
+// And one that is no walk: the phone held in one place and turned across the tree and back.
+// Nothing can then be placed; the lights are to come out as seen from there (`weaveStill`),
+// upright and the right way round, and a real walk is never to be taken for that.
 //
 // All of it is gone through with each of the two blink patterns (pattern.js): the one the lights
 // blink now, and the one the first walks were filmed with, whose recordings are still gone through.
@@ -25,7 +28,7 @@
 
 import { makePattern } from '../public/pattern.js';
 import { createFollower } from '../public/follow.js';
-import { weave, asLayout, keepPlaced } from '../public/weave.js';
+import { weave, weaveStill, asLayout, keepPlaced } from '../public/weave.js';
 import { standing } from '../public/place.js';
 
 let seed = 7;
@@ -77,7 +80,7 @@ function colourAt(i, time, sentAt) {
   return shows[i][k % STEPS] > 0 ? 120 : -120;
 }
 
-function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], narrow = null, drowned = [], shakenFrom = -1, shakenTo = -1, looks = 0, sunny = false }) {
+function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stillTo = -1, onlyThen = [], narrow = null, drowned = [], shakenFrom = -1, shakenTo = -1, looks = 0, sunny = false, spot = false }) {
   const partner = new Map(drowned.flatMap(([a, b]) => [[a, b], [b, a]]));
   const stood = Math.max(0, stillTo - stillFrom);
   seed = 7;
@@ -109,8 +112,15 @@ function walk({ seconds = 40, blindFrom = -1, blindTo = -1, stillFrom = -1, stil
       a = spot(look) + (away ? ((into - (each - 1.5)) / 1.5) * (spot(look + 1) - spot(look)) : 0);
       sway = away ? 0 : 0.06 * Math.sin((2 * Math.PI * into) / 5);
     }
-    const C = [1.15 * Math.sin(a) + sway * Math.cos(a), 1.15 * Math.cos(a) - sway * Math.sin(a), 0.8 + 0.1 * Math.sin(walked * 0.7)];
-    const aim = [0.05 * Math.sin(t), 0, 0.72 + 0.05 * Math.cos(t * 1.3)];
+    let C = [1.15 * Math.sin(a) + sway * Math.cos(a), 1.15 * Math.cos(a) - sway * Math.sin(a), 0.8 + 0.1 * Math.sin(walked * 0.7)];
+    let aim = [0.05 * Math.sin(t), 0, 0.72 + 0.05 * Math.cos(t * 1.3)];
+    if (spot) {
+      // In one place instead, in front of the tree: the hand moves the phone a centimetre or so,
+      // and turns it across the tree and back, and up and down it, so that lights leave the
+      // picture and come back into it.
+      C = [0.01 * Math.sin(t * 2.1), 1.15 + 0.01 * Math.sin(t * 1.7 + 1), 0.8 + 0.01 * Math.sin(t * 2.6 + 2)];
+      aim = [0.3 * Math.sin((2 * Math.PI * t) / 9), 0, 0.72 + 0.2 * Math.sin((2 * Math.PI * t) / 13)];
+    }
     const f = aim.map((v, c) => v - C[c]);
     const fl = Math.hypot(...f);
     const fwd = f.map((v) => v / fl);
@@ -260,6 +270,12 @@ for (const [label, options, least, allow = {}] of [
     failed = true;
     continue;
   }
+  // A walk is not one spot: it must never come out as the flat map of someone who stood still.
+  if (weaveStill(job.sightings, job.turning, job.lightOf, { count: COUNT, sizeOf: job.sizeOf })) {
+    console.log(`FAIL ${label}: taken for a scan from one spot`);
+    failed = true;
+    continue;
+  }
   // The answer has the world's directions already: only its size and its origin are its own.
   const placed = made.lights.map((l, i) => (l.how === 'seen' ? i : -1)).filter((i) => i >= 0);
   const mean = (list) => [0, 1, 2].map((c) => list.reduce((s, p) => s + p[c], 0) / list.length);
@@ -294,6 +310,65 @@ for (const [label, options, least, allow = {}] of [
   if (!ok) failed = true;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: codes read for ${read.lights} of ${COUNT} lights (clock fit ${read.fit.toFixed(2)}, ${read.lag} ms), ${placed.length} placed in ${made.parts} part(s), ` +
     `typically ${typical.toFixed(2)} cm off, worst ${worst.toFixed(1)}; camera typically ${cams[cams.length >> 1].toFixed(2)} cm off (worst ${worstCam.toFixed(1)}), one picture's spot ${spotOff.toFixed(2)}; ${job.sightings.length} sightings, ${ms} ms`);
+}
+// From one spot.
+{
+  const label = 'the phone held in one place and turned across the tree and back, for 30 seconds';
+  const { follower, cameras } = walk({ seconds: 30, spot: true });
+  const read = follower.read();
+  const job = follower.sightings((4 * RATE) / 30);
+  let placed = 0;
+  try {
+    placed = weave(job.sightings, job.turning, job.lightOf, { count: COUNT, sizeOf: job.sizeOf })?.seen ?? 0;
+  } catch {
+    placed = 0;
+  }
+  const began = performance.now();
+  const made = weaveStill(job.sightings, job.turning, job.lightOf, { count: COUNT, sizeOf: job.sizeOf });
+  const ms = Math.round(performance.now() - began);
+  if (!made) {
+    console.log(`FAIL ${label}: no map of the lights as seen from there`);
+    failed = true;
+  } else {
+    // Which way each light really lies from the spot, and where a picture taken there, level
+    // and aimed at the middle of the lights, would show it: to the right (a) and up (b).
+    const C = [0, 1.15, 0.8];
+    const unit = (v) => v.map((x) => x / Math.hypot(...v));
+    const truly = lights.map((p) => unit(p.map((x, c) => x - C[c])));
+    const seen = made.lights.flatMap((l, i) => (l.how === 'seen' ? [i] : []));
+    const angle = (a, b) => (Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))) * 180) / Math.PI;
+    // The sheet is one unit from the camera, so the angle between any two lights on it, seen
+    // from the camera, is to be the angle between them in the room.
+    const out = [];
+    for (const i of seen) {
+      const mine = [];
+      for (const j of seen) if (j !== i) mine.push(Math.abs(angle(unit(made.lights[i].at), unit(made.lights[j].at)) - angle(truly[i], truly[j])));
+      out.push(mine.sort((x, y) => x - y)[mine.length >> 1]);
+    }
+    out.sort((x, y) => x - y);
+    const layout = asLayout(made);
+    const m = unit([0, 1, 2].map((c) => seen.reduce((sum, i) => sum + truly[i][c], 0)));
+    const right = unit([m[1], -m[0], 0]);
+    const up = [right[1] * m[2] - right[2] * m[1], right[2] * m[0] - right[0] * m[2], right[0] * m[1] - right[1] * m[0]];
+    const along = (list, axis, c) => {
+      // How well the layout's x (or y) goes with the picture's right (or up): 1 is exactly.
+      const a = list.map((i) => (truly[i][0] * axis[0] + truly[i][1] * axis[1] + truly[i][2] * axis[2]) / (truly[i][0] * m[0] + truly[i][1] * m[1] + truly[i][2] * m[2]));
+      const b = list.map((i) => layout.points[i][c]);
+      const [ma, mb] = [a, b].map((v) => v.reduce((x, y) => x + y, 0) / v.length);
+      let [ab, aa, bb] = [0, 0, 0];
+      a.forEach((v, n) => ((ab += (v - ma) * (b[n] - mb)), (aa += (v - ma) ** 2), (bb += (b[n] - mb) ** 2)));
+      return ab / Math.sqrt(aa * bb);
+    };
+    const [acrossFit, upFit] = [along(seen, right, 0), along(seen, up, 1)];
+    const deep = Math.max(...layout.points.map((p) => p[2])) - Math.min(...layout.points.map((p) => p[2])); // flat: all at one depth
+    const typical = out[out.length >> 1];
+    const worst = out[out.length - 1];
+    // (A light or two may come out on its glint, a degree and a half from the bulb.)
+    const ok = read.lights >= 57 && placed < 10 && seen.length >= 57 && typical < 0.3 && worst < 2.5 && acrossFit > 0.995 && upFit > 0.995 && deep < 1e-9 && layout.points.length === COUNT;
+    if (!ok) failed = true;
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: codes read for ${read.lights} of ${COUNT} lights, ${placed} placed (none can be, from one spot); as seen from there ${seen.length} are laid out flat, ` +
+      `typically ${typical.toFixed(2)} degrees from where they lie, worst ${worst.toFixed(1)}; the right way round (${acrossFit.toFixed(3)}) and up (${upFit.toFixed(3)}); the dots swayed ${made.still.sway} degrees; ${job.sightings.length} sightings, ${ms} ms`);
+  }
 }
 }
 // A light that an earlier map of the walk had placed and a later one has not keeps its place

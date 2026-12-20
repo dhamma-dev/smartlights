@@ -1,8 +1,6 @@
 // Phone app: calibrate with the camera, then paint on the lights.
 // With ?cam=sim the "camera" is the simulator running in a frame beside the app.
 
-import { calibrate } from './calibrate.js';
-import { scan } from './scan.js';
 import { askMotion, newScan, scanMark } from './newscan.js';
 import { reconstruct } from './space.js';
 import { compare } from './compare.js';
@@ -114,7 +112,7 @@ async function sendFrame(buf, made) {
     err.stoodDown = true;
     throw err;
   }
-  if (res.status === 400) throw new Error('The number of lights changed. Calibrate again.');
+  if (res.status === 400) throw new Error('The number of lights changed. Map them again on the Calibrate tab.');
 }
 
 // ---- layout ----
@@ -211,16 +209,12 @@ function setTab(tab) {
 
 function refresh() {
   document.body.classList.toggle('busy', state.busy);
-  $('#btn-calibrate').disabled = !video.srcObject || state.busy;
-  $('#btn-scan').disabled = !video.srcObject || state.busy;
-  $('#btn-scan').hidden = state.scanning;
   $('#btn-capture').hidden = state.scanning;
   $('#btn-capture').disabled = !video.srcObject || state.busy;
   $('#btn-paint').disabled = (!video.srcObject && !REPLAY) || state.busy;
-  $('#btn-paint').hidden = state.scanning;
+  $('#btn-paint').hidden = state.busy;
   $('#btn-quick').hidden = state.busy || REPLAY || !video.srcObject || !canQuick();
   $('#btn-quick').classList.toggle('on', quick);
-  $('#btn-calibrate').hidden = state.scanning;
   $('#btn-finish').hidden = !state.scanning;
   $('#btn-camera').hidden = !!video.srcObject || state.busy;
   $('#btn-cancel').hidden = !state.busy;
@@ -349,102 +343,7 @@ document.addEventListener('visibilitychange', async () => {
 });
 let leftMidRun = false;
 
-// `walk` is false for a still calibration from one spot, true for a walk-around scan (scan.js),
-// which also keeps what the lights looked like from other spots along the walk.
 let finishWalk = null;
-async function runCalibration(walk = false) {
-  abort = new AbortController();
-  state.busy = true;
-  state.scanning = walk;
-  if (walk) simCamera()?.only?.(true); // in the lab: drags move the simulator's camera, nothing else
-  state.preview = [];
-  refresh();
-  const report = { agent: navigator.userAgent };
-  // Keep the screen from dimming or locking part-way through.
-  const awake = await navigator.wakeLock?.request('screen').catch(() => null);
-  report.awake = !!awake;
-  leftMidRun = false;
-  try {
-    await ensureCamera();
-    const config = await getJSON('/api/config');
-    state.strings = config.strings;
-    if (config.count !== state.count) {
-      // The lights changed: viewpoints made for the old set no longer apply.
-      state.count = config.count;
-      state.viewId = null;
-      await loadViews();
-    }
-    const shared = { video, count: state.count, strings: config.strings, sendFrame, signal: abort.signal, onStatus: say };
-    const result = walk
-      ? await scan({
-        ...shared,
-        report,
-        until: new Promise((done) => (finishWalk = done)),
-        onProgress(now) {
-          state.preview = now.points;
-          $('#progress').value = now.guide.maps ? now.guide.placed / state.count : 0;
-          drawOverlay();
-        },
-      })
-      : await calibrate({
-        ...shared,
-        report,
-        onProgress(fraction, points) {
-          state.preview = points;
-          $('#progress').value = fraction;
-          drawOverlay();
-        },
-      });
-    // Save it as a new viewpoint, or over the one chosen in the "save as" menu. A walk-around
-    // scan is always saved as a new map of its own: it never takes the place of another.
-    const replace = walk ? null : state.views.find((v) => v.id === $('#save-as').value && !isWhole(v));
-    // A walk-around scan is a map, and named as one; a still calibration is a viewpoint.
-    const kind = walk ? 'Scan' : 'Viewpoint';
-    let number = (walk ? wholeMaps().length : state.views.length) + 1;
-    while (state.views.some((v) => v.name === `${kind} ${number}`)) number++;
-    const view = {
-      id: replace?.id,
-      name: replace?.name || `${kind} ${number}`,
-      count: result.count, aspect: result.aspect, points: result.points, frames: result.frames, more: result.more,
-      pose: simCamera()?.get(), // in the lab, where the simulator's camera was
-    };
-    const res = await fetch('/api/views', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(view),
-    });
-    view.id = (await res.json()).id;
-    drawings.delete(view.id);
-    await loadViews();
-    const wasWhole = wholeMaps().length > (isWhole(view) ? 1 : 0);
-    await useMap(isWhole(view) ? view.id : STILLS);
-    useView(view.id);
-    say((walk
-      ? `Recognised ${result.found} of ${result.count} lights from ${result.frames.length + 1} spots along the walk. Saved as "${view.name}", a map of its own.`
-      : `Found ${result.seen} of ${result.count} lights. Saved as "${view.name}".`) +
-      (wasWhole ? ' The map in use can be changed back under Map.' : ''));
-    if (state.effect === 'none') setEffect('rainbow');
-    setTab('draw');
-  } catch (err) {
-    report.error = err.message;
-    if (leftMidRun) report.left = true;
-    say(leftMidRun ? `The phone went to sleep or the page was left, so the ${walk ? 'scan' : 'calibration'} was stopped. Start it again.` : err.message);
-    sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
-  } finally {
-    // Send the numbers to the server's log so a failed run on a phone can be diagnosed.
-    fetch('/api/log', { method: 'POST', body: JSON.stringify(report) }).catch(() => {});
-    state.busy = false;
-    if (state.scanning) {
-      simCamera()?.only?.(false);
-      simCamera()?.walk?.(false);
-    }
-    state.scanning = false;
-    $('#progress').value = 0;
-    awake?.release().catch(() => {});
-    refresh();
-    await restartCamera();
-  }
-}
 
 // Photograph the room from all round, with the camera's position known for each photograph
 // from the mapped lights (capture.js). The photographs go to the server's captures folder.
@@ -541,13 +440,18 @@ async function runPaint(motion) {
         // half the distance between two lights from where it really was.)
         const late = now.marks;
         const advice = now.still ? 'still' : late ? (now.quiet > 12 ? 'quiet' : 'rest') : 'walk';
-        if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1] || now.slow !== shownPlaced[2]) {
-          shownPlaced = [now.placed, advice, now.slow];
+        const read = advice === 'still' ? now.read : 0; // (said only then)
+        if (now.placed !== shownPlaced[0] || advice !== shownPlaced[1] || now.slow !== shownPlaced[2] || read !== shownPlaced[3]) {
+          shownPlaced = [now.placed, advice, now.slow, read];
           const todo = now.onTree ? 'still blinking blue on the tree' : 'not green on screen';
           const left = state.count - now.placed;
           const rest = `Blue rings on screen show where the other ${left === 1 ? 'one' : left} should be (dashed: round the back). Go after ${left === 1 ? 'it' : 'them'}, or tap Finish: ${left === 1 ? 'it is' : 'they are'} then put midway between ${left === 1 ? 'its' : 'their'} neighbours on the wire, about half a light's spacing off.`;
           say(`${now.placed} of ${state.count} lights placed. ` + {
-            still: 'Some lights here have been read but cannot be placed from one spot: take a step to the side, keeping them in the picture.',
+            // (From one spot nothing tells how far off a light is. A scan finished there is kept
+            // all the same, as the lights seen from that spot: see `weaveStill` in weave.js.)
+            still: (now.placed
+              ? `${now.read - now.placed} more have been read, but cannot be placed from this spot: take a step or two to the side, keeping them in the picture, and they turn green.`
+              : `${now.read} have been read, but from one spot none can be placed: take a step or two to the side, keeping them in the picture, and they turn green. Or tap Finish to keep them flat, as seen from here.`),
             quiet: `No new one for a while. ${rest}`,
             rest,
             walk: `Go after the ones ${todo}: each takes ${now.quick ? 'a second or so' : 'a couple of seconds'} in clear view. When all in view are done, move on round; then tap Finish.`,
@@ -566,13 +470,23 @@ async function runPaint(motion) {
     drawings.delete(view.id);
     await loadViews();
     const others = mapsNow().length > 1;
-    await useMap(view.id);
-    useView(view.id);
     const rest = made.count - made.seen;
-    say(`Placed ${made.seen} of ${made.count} lights from a walk of ${Math.round(made.seconds)} seconds` +
+    // (From one spot: the lights as seen from there, which is no map of them in 3D.)
+    const flat = !!made.solved.flat;
+    // A scan becomes the map in use, but not a flat one in place of a map in 3D: that would be
+    // a step down, taken by standing still. It is saved beside it, to be chosen under Map.
+    const kept = flat && mapInUse()?.views.some((v) => v.solved && !v.solved.flat) ? mapInUse() : null;
+    if (!kept) {
+      await useMap(view.id);
+      useView(view.id);
+    }
+    say((flat ? `Read ${made.seen} of ${made.count} lights from one spot` : `Placed ${made.seen} of ${made.count} lights from a walk of ${Math.round(made.seconds)} seconds`) +
       (rest === 1 ? '; the other one is put on the wire between its neighbours' : rest ? `; the other ${rest} are put on the wire between their neighbours` : '') +
-      `. Saved as "${view.name}", a map of its own.` + (others ? ' The map in use can be changed under Map.' : '') +
-      (REPLAY ? '' : rest ? ' On the tree for a moment: green lights were placed, red ones were never seen.' : ' On the tree for a moment: every light green.') +
+      (flat
+        ? `. Saved as "${view.name}", flat, as seen from here: the phone stayed in one place, and that does not tell how far off each light is. ` +
+          (kept ? `The lights still go by "${kept.name}", the map in 3D; "${view.name}" can be chosen under Map.` : 'For a map in 3D, scan again and take a step or two to the side with the lights in the picture.')
+        : `. Saved as "${view.name}", a map of its own.`) + (others && !kept ? ' The map in use can be changed under Map.' : '') +
+      (REPLAY ? '' : rest ? ` On the tree for a moment: green lights were ${flat ? 'read' : 'placed'}, red ones were never seen.` : ' On the tree for a moment: every light green.') +
       // Faster, asked for and not had: said, since the walk will have felt no quicker.
       (!made.quick || (made.quick.ok && made.quick.hold < 110) ? ''
         : made.quick.ok ? ` (Faster was on, but only ${made.quick.rate ?? 'half the'} pictures a second came, so the lights blinked at nearly their ordinary pace.)`
@@ -595,7 +509,8 @@ async function runPaint(motion) {
       });
     }
     if (state.effect === 'none') setEffect('rainbow');
-    setTab('draw');
+    // (A flat scan that did not take over stays on this tab, where it says so.)
+    if (!kept) setTab('draw');
   } catch (err) {
     say(leftMidRun ? 'The phone went to sleep or the page was left, so the scan was stopped. Start it again.' : err.message);
     sendFrame(new Uint8Array(state.count * 3)).catch(() => {});
@@ -634,6 +549,8 @@ function mapsNow() {
   return maps;
 }
 const wholeMaps = () => mapsNow().filter((m) => m.id !== STILLS);
+// The latest scan that is a map in 3D (one made from a single spot is flat: `weaveStill` in weave.js).
+const mapIn3D = () => wholeMaps().filter((m) => !m.views.some((v) => v.solved?.flat)).pop() || null;
 const mapInUse = () => mapsNow().find((m) => m.id === state.mapId) || null;
 // The viewpoints on offer: those of the map in use, and the angles chosen by turning its model.
 const viewsInUse = () => {
@@ -672,11 +589,7 @@ function showViews() {
   $('#map-select').value = state.mapId || '';
   $('#maps').hidden = maps.length < 2;
   $('#view-select').replaceChildren(...viewsInUse().map((v) => new Option(v.name, v.id)));
-  // A calibration may be saved over another viewpoint, but never over a whole scan.
-  const stills = state.views.filter((v) => !isWhole(v));
-  $('#save-as').replaceChildren(new Option('Save as a new viewpoint', ''), ...stills.map((v) => new Option(`Replace "${v.name}"`, v.id)));
   $('#views').hidden = !state.views.length;
-  $('#save-as').hidden = !stills.length;
   $('#view-select').value = state.viewId || '';
 }
 
@@ -718,9 +631,14 @@ function updateSpace() {
   const solved = real.length === 1 && real[0].solved;
   if (solved && solved.points?.length === state.count) {
     const located = solved.sure.filter(Boolean).length;
-    set({ points: solved.points, sure: solved.sure, located, views: solved.pictures, flat: false });
+    // (A scan made from one spot is the lights as seen from there: flat, and used so.)
+    set({ points: solved.points, sure: solved.sure, located, views: solved.pictures, flat: !!solved.flat });
     const rest = state.count - located;
-    tell(`3D map "${real[0].name}": ${located} of ${state.count} lights placed, from a walk of ${solved.seconds} seconds.` +
+    const better = solved.flat && mapIn3D();
+    tell((solved.flat
+      ? `"${real[0].name}" is flat: ${located} of ${state.count} lights as seen from the one spot it was scanned from, so effects are laid over them as seen from there. ` +
+        (better ? `Choose "${better.name}" under Map` : 'Scan again with a step or two to the side') + ', and they run in true 3D, right from any angle.'
+      : `3D map "${real[0].name}": ${located} of ${state.count} lights placed, from a walk of ${solved.seconds} seconds.`) +
       (rest ? ` The other ${rest} are put on the wire between their neighbours.` : ''));
     return;
   }
@@ -739,7 +657,10 @@ function updateSpace() {
   ]);
   if (spots.length < 2) {
     set(null);
-    tell('Effects are laid flat over the lights as seen from this viewpoint. Calibrate from a second, different spot, or use Scan in 3D, and they run in true 3D, right from any angle.');
+    // (With a scan saved, true 3D is one choice away; without one, it is a New scan away.)
+    const scan = mapIn3D();
+    tell('Effects are laid flat over the lights as seen from this viewpoint. ' +
+      (scan ? `Choose "${scan.name}" under Map` : 'Tap New scan on the Calibrate tab and walk round the lights') + ', and they run in true 3D, right from any angle.');
     return;
   }
   tell('Working out where the lights are in 3D…');
@@ -1295,17 +1216,17 @@ for (const b of document.querySelectorAll('nav button')) b.onclick = () => setTa
 $('#btn-camera').onclick = async () => {
   try {
     await startCamera();
-    say('Aim so every light is in view, keep the phone still, then calibrate.');
+    say('Tap New scan, then move steadily round the lights while they blink.');
   } catch (err) {
     say(err.message);
   }
   refresh();
 };
-$('#btn-calibrate').onclick = () => runCalibration(false);
-$('#btn-scan').onclick = () => runCalibration(true);
 $('#btn-capture').onclick = () => {
-  // It needs the lights mapped in 3D to know where the camera is.
-  if (!state.space || state.space.flat || !state.space.focal) return say('Capturing the room needs the lights mapped in 3D first: use Scan in 3D, then come back to this.');
+  // It needs the lights mapped in 3D to know where the camera is, and the map to say how far the
+  // camera's lens sees. Only maps from the older walk-round scan (now gone from this tab) say
+  // that: a map from New scan does not, yet.
+  if (!state.space || state.space.flat || !state.space.focal) return say('Capturing the room does not yet work with a map from New scan: it needs one from the older "Scan in 3D", chosen under Map.');
   runCapture();
 };
 // (The phone hands out motion readings only if asked right in the tap.)
@@ -1512,7 +1433,8 @@ await loadViews();
 if (state.views.length) {
   const last = localStorage.getItem('viewpoint');
   useView(viewsInUse().some((v) => v.id === last) ? last : (viewsInUse()[0] || state.views[0]).id);
-  say('Using a saved viewpoint. Calibrate again if the lights have moved, or from a new spot to add another.');
+  const scan = wholeMaps().find((m) => m.id === state.mapId);
+  say((scan ? `Using "${scan.name}", ${scan.views.some((v) => v.solved?.flat) ? 'the lights as scanned from one spot' : 'the map from a scan'}.` : 'Using a saved viewpoint.') + ' If the lights have moved, start the camera and tap New scan: it is saved as a map of its own, beside this one.');
   if (lastEffect && state.effect === 'none') setEffect(lastEffect, { cut: true });
   setTab(lastEffect === 'morph' ? 'morph' : 'draw');
 }
