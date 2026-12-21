@@ -133,6 +133,8 @@ export const GENES = [
   ['drips', 'Drops', 0, 1, 0, 'rollers', 'Drops that land near the top and run down the shape from light to light, the steepest way.'],
   ['dripRate', 'Drop speed', 0.2, 3, 1, 'rollers', 'Trickling, or pouring.'],
   ['rollHue', 'Colours', 0, 1, 0.5, 'rollers', 'Marbles and drops all one colour, or each its own.'],
+
+  ['blocks', 'Colour blocks', 0, 6, 0, 'colour', 'Each band is cut into this many blocks of one colour apiece, which travel with the band while their colours change. Hard edge sets how crisp the seams between them are.'],
 ].map(([id, name, min, max, usual, group, about], at) => ({ id, name, min, max, usual, group, about, at }));
 
 const G = Object.fromEntries(GENES.map((g) => [g.id, g.at]));
@@ -157,11 +159,13 @@ const P = (id, name, palette, genes, more = {}) => ({
   kin: !more.from ? 'new' : genes.smear ? 'flow' : genes.motes ? 'sparks' : 'bands', ...more,
 });
 const ON_SHAPE = { kin: 'shape' };
+const WHOLE = { kin: 'whole' };
 export const KIN = [
   { id: 'bands', name: 'Bands of light' },
   { id: 'sparks', name: 'Sparks' },
   { id: 'flow', name: 'Flowing' },
   { id: 'shape', name: 'On the shape' },
+  { id: 'whole', name: 'Whole tree' },
   { id: 'new', name: 'New' },
   { id: 'kept', name: 'Yours' },
 ];
@@ -250,6 +254,20 @@ export const PRESETS = [
   P('honey', 'Dripping gold', 'gold', { speed: 0, level: 0, drips: 0.4, dripRate: 0.45, rollHue: 0.04, hue: 0.24, cycle: 0, trail: 0.7 }, ON_SHAPE),
   P('smokerun', 'Marbles in smoke', 'sunset', { speed: 0, level: 0, marbles: 0.34, marbleSize: 3, pull: 1, drag: 0.15, rollHue: 0.6, core: 0.5, trail: 0.85, smear: 0.7, updraft: 0.3, curl: 0.4 }, ON_SHAPE),
   P('sparkler', 'Sparkler', 'gold', { speed: 0, level: 0, hue: 0.25, motes: 0.8, moteSize: 0.09, spread: 0, fling: 0.9, weight: 0.9, life: 1.1, core: 0.8, moteHue: 0.1, trail: 0.2 }),
+
+  // The whole tree in broad fields of colour, every light lit: turning like the lighthouse,
+  // rising and sinking through it, wound round it. They turn about the upright through the
+  // middle of the lights, as the lighthouse does (and laid flat, about the line of sight, as a
+  // pinwheel). Colour bands times Spokes is a whole number in each, so the colours join up
+  // round the back.
+  P('quarters', 'Quarters', 'cane', { arms: 2, blocks: 2, edge: 0.6, speed: 0.2 }, WHOLE),
+  P('fourcolours', 'Four colours', 'rainbow', { arms: 2, blocks: 2, edge: 0.6, tint: 0.5, speed: 0.2, cycle: 0.02 }, WHOLE),
+  P('wheel', 'Colour wheel', 'rainbow', { arms: 1, speed: 0.1 }, WHOLE),
+  P('layers', 'Rising layers', 'rainbow', { y: 1.6, blocks: 1, edge: 0.5, tint: 0.2, speed: 0.15 }, WHOLE),
+  P('sinking', 'Sinking layers', 'lava', { y: 1.6, blocks: 1, tint: 0.2, speed: -0.12, warp: 0.25, grain: 1, churn: 0.15 }, WHOLE),
+  P('barber', 'Barber pole', 'cane', { arms: 1, twist: 0.7, blocks: 2, edge: 0.6, speed: 0.12 }, WHOLE),
+  // (One band, the rest dark, and the band changing colour as it goes.)
+  P('winding', 'Winding band', 'aurora', { arms: 1, twist: 0.7, depth: 1, width: 0.5, edge: 0.4, tint: 0, speed: 0.12, cycle: 0.03 }, WHOLE),
 ];
 
 // ---- the pattern ----
@@ -479,6 +497,12 @@ export function makeMorph(L) {
     const funnel = g[G.funnel];
     const middle = g[G.middle];
     const liquid = g[G.liquid];
+    // Colour blocks come in whole numbers. Between two of them the blocks melt into the smooth
+    // colours and form again as the next number, so a pattern on its way from four blocks to
+    // two never shows blocks that do not fit their bands.
+    const blockN = Math.round(g[G.blocks]);
+    const blocky = blockN < 1 ? 0 : clamp01(2 - 8 * Math.abs(g[G.blocks] - blockN));
+    const seam = 0.2 * (1 - g[G.edge]); // how much of a block, either side of a seam, the change of colour takes
     const rolling = g[G.marbles] * MARBLES;
     const dripping = g[G.drips] * DROPS;
     if ((climb || skin || own > 0.001 || liquid > 0.01 || dripping > 0.01) && !shape) shape = L.shape;
@@ -640,6 +664,27 @@ export function makeMorph(L) {
             }
             const lit = 1 - depth + depth * band;
             let p = tint * (base + arm - shift) - tintMove + hue; // (Shift slides the bands, not their colours.)
+            if (blocky > 0.001) {
+              // In blocks: which block of its band this light is in, counted from the first band
+              // on, is its colour. A block is centred on the band's peak, so with one block to a
+              // band each band is one colour to its edges. Across a seam the count is eased from
+              // the one block to the next.
+              const u = phase * blockN + 0.5;
+              let block = Math.floor(u);
+              const into = u - block;
+              if (seam > 1e-4) {
+                if (into > 1 - seam) {
+                  const k = (into - 1 + seam) / (2 * seam);
+                  block += k * k * (3 - 2 * k);
+                } else if (into < seam) {
+                  const k = (into + seam) / (2 * seam);
+                  block += k * k * (3 - 2 * k) - 1;
+                }
+              }
+              let turn = (tint * block) / blockN + hue - p;
+              turn -= Math.round(turn); // the short way round the colours
+              p += turn * blocky;
+            }
             p -= Math.floor(p);
             if (steps > 0.001) p += steps * (Math.floor(p * shades) / shades - p);
             const j = (Math.min(255, p * 256) | 0) * 3;
@@ -1108,7 +1153,7 @@ export function makeMorph(L) {
 const WEIGH = {
   sizing: 0.001, // (nothing to see in it, so it has no say in what is like what)
   arms: 2, scatter: 2, along: 1.6, span: 1.3, warp: 1.6, copies: 1.5, swing: 1.6, width: 1.5, depth: 1.5, pick: 2, heat: 1.5, tail: 1.3, steps: 1.3,
-  climb: 1.5, skin: 1.5, motes: 2.5, smear: 2.5, level: 1.5, sync: 1.5, own: 1.5, liquid: 2.5, marbles: 2.5, drips: 2.5,
+  climb: 1.5, skin: 1.5, motes: 2.5, smear: 2.5, level: 1.5, sync: 1.5, own: 1.5, liquid: 2.5, marbles: 2.5, drips: 2.5, blocks: 1.5,
 };
 
 // Where each of `list` (things with `.genes`) goes on the map: [[x, y], ...], each 0..1.

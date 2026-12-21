@@ -101,6 +101,11 @@ export const PALETTES = [
   { id: 'halloween', name: 'Halloween', loop: true, stops: ['#ff7a00', '#6a00b8', '#39ff14', '#ff7a00', '#1a0030'] },
   { id: 'lava', name: 'Lava', loop: true, stops: ['#ff1500', '#ff7b00', '#ffd000', '#ff2d6f', '#8a0030'] },
   { id: 'glow', name: 'Glow-worm', loop: true, stops: ['#d8ff3a', '#9dff00', '#ffe95a'] },
+  // Two colours each, for stripes, quarters and layers.
+  { id: 'cane', name: 'Red and white', loop: true, stops: ['#ff1a1a', '#ffffff'] },
+  { id: 'holly', name: 'Red and green', loop: true, stops: ['#ff1a1a', '#12b83a'] },
+  { id: 'frost', name: 'Blue and white', loop: true, stops: ['#1463ff', '#ffffff'] },
+  { id: 'regal', name: 'Purple and gold', loop: true, stops: ['#7a1fff', '#ffb300'] },
   { id: 'fire', name: 'Fire', stops: ['#000000', '#5a0a00', '#d43a00', '#ffa400', '#fff3b0'] },
   { id: 'ember', name: 'Ember', stops: ['#000000', '#3a0500', '#a81c00', '#ff5a00', '#ffb347'] },
   { id: 'gold', name: 'Gold', stops: ['#1a0d00', '#8a5200', '#ffb300', '#ffe9a0', '#ffffff'] },
