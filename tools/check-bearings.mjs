@@ -14,8 +14,10 @@
 //   - what each dot is likely to be: a dot near where a light not yet placed should be, that
 //     light; a placed light's dot gets no hint, but for one given before its light was placed,
 //     which stays;
-//   - a dot followed for six steps of the pattern: read on a right hint, not on a wrong one, and
-//     not at all without.
+//   - a dot followed for nine steps of the pattern: read on a right hint, not on a wrong one, and
+//     not at all without; one followed for six is not read even on a right hint, and neither is
+//     one that shows another light's colours which happen, for those six steps, to be the same as
+//     the hinted light's (the image of some other light, lying where this one is looked for).
 //
 //   node tools/check-bearings.mjs
 
@@ -189,9 +191,10 @@ follow('the map worked out afresh half-way, larger and elsewhere', { kept: false
 }
 
 // A dot read on a hint. Twenty lights blink where they stand for ten seconds; then a dot comes up
-// and is followed for six steps of the pattern.
+// and is followed for a few steps of the pattern, showing the colours of the light `as`.
 {
-  const reading = (said) => {
+  const LATE = 40; // the light whose dot comes up late
+  const reading = (said, { lasting = 9.4, as = LATE } = {}) => {
     seed = 11;
     const follower = createFollower({ width: W, height: H, focal: FOCAL, count: COUNT, hold: HOLD, code: 'even' });
     const sentAt = [];
@@ -204,7 +207,6 @@ follow('the map worked out afresh half-way, larger and elsewhere', { kept: false
       return k < 0 ? 0 : shows[i][k % STEPS] > 0 ? 120 : -120;
     };
     const R = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-    const LATE = 40; // the light whose dot comes up late
     let id = null;
     let readAt = null;
     for (let n = 0; n < 12 * RATE; n++) {
@@ -212,8 +214,8 @@ follow('the map worked out afresh half-way, larger and elsewhere', { kept: false
       const dots = [];
       for (let i = 0; i < 20; i++) dots.push([60 + 30 * i, 300 + 37 * (i % 7), 22, colour(i, time), 0.9]);
       const from = 10000;
-      const until = from + 6.4 * HOLD;
-      if (time >= from && time < until) dots.push([400, 900, 22, colour(LATE, time), 0.9]);
+      const until = from + lasting * HOLD;
+      if (time >= from && time < until) dots.push([400, 900, 22, colour(as, time), 0.9]);
       const live = follower.picture(time, R, dots);
       const late = live.find((d) => Math.abs(d.x - 400) < 3 && Math.abs(d.y - 900) < 3);
       if (late && id === null) id = late.id;
@@ -227,9 +229,21 @@ follow('the map worked out afresh half-way, larger and elsewhere', { kept: false
     return { light: follower.tracks[id]?.light ?? null, hinted: !!follower.tracks[id]?.parts?.hinted, readAt, LATE };
   };
   const none = reading(null);
-  const right = reading({ light: 40, others: [39, 41, 12] });
+  const right = reading({ light: LATE, others: [39, 41, 12] });
   const wrong = reading({ light: 41, others: [39, 40] });
-  say(none.light === null && right.light === 40 && right.hinted && wrong.light === null, 'a dot followed for six steps of the pattern', `with no hint read as ${none.light === null ? 'nothing' : `light ${none.light}`}; hinted rightly, as light ${right.light} after ${right.readAt?.toFixed(1)} steps; hinted as its neighbour, as ${wrong.light === null ? 'nothing' : `light ${wrong.light}`}`);
+  say(none.light === null && right.light === LATE && right.hinted && wrong.light === null, 'a dot followed for nine steps of the pattern', `with no hint read as ${none.light === null ? 'nothing' : `light ${none.light}`}; hinted rightly, as light ${right.light} after ${right.readAt?.toFixed(1)} steps; hinted as its neighbour, as ${wrong.light === null ? 'nothing' : `light ${wrong.light}`}`);
+  // Six steps are too few to go by, whatever the hint: a hundred lights hold several that show
+  // the same six. One such light's image, lying where the hinted light is looked for, must not
+  // be taken for it. (The steps the dot is seen through: those from 10 seconds in. Two lights
+  // that show the same through all of them are found, and the one is hinted as the other.)
+  const first = Math.floor((10000 - 80) / HOLD);
+  const alike = (i, j) => [0, 1, 2, 3, 4, 5, 6].every((k) => shows[i][(first + k) % STEPS] === shows[j][(first + k) % STEPS]);
+  let twins = null;
+  for (let i = 20; i < COUNT && !twins; i++) for (let j = 20; j < COUNT && !twins; j++) if (i !== j && Math.abs(i - j) > 1 && alike(i, j)) twins = [i, j];
+  const brief = reading({ light: LATE, others: [39, 41, 12] }, { lasting: 6.4 });
+  const image = twins && reading({ light: twins[0], others: [twins[0] - 1, twins[0] + 1] }, { lasting: 6.4, as: twins[1] });
+  say(brief.light === null && image && image.light === null, 'a dot followed for six steps of the pattern', `hinted rightly, read as ${brief.light === null ? 'nothing' : `light ${brief.light}`}; ` +
+    (image ? `showing the colours of light ${twins[1]}, which are those of light ${twins[0]} for these six steps, and hinted as light ${twins[0]}: read as ${image.light === null ? 'nothing' : `light ${image.light}`}` : 'no two lights show the same in these six steps, so an image could not be tried'));
 }
 
 console.log(failed ? `${failed} FAILED` : 'all ok');
