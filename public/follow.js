@@ -49,8 +49,19 @@ const WRONG = -3;
 const NEED = 5; // how much must speak for a light: ten steps' worth, a second and a bit
 const CLEAR = 4; // and by how much it must beat the next light
 const PARTS = 8; // at most this many lights in the life of one dot
-const HINTED = 5; // steps of its light's colours a dot must have shown to be read on a hint (see `hint`)
-const BEATEN = 2; // and in this many more steps than that light must every other likely light be ruled out
+// A dot read on a hint (see `hint`) must have shown its light's colours for HINTED steps, and every
+// other likely light must be ruled out in BEATEN more steps than that light. Where the dot lies
+// says which light it likely is, but not that it is a light of that place at all: the image of
+// another light in a window or a bauble falls where it will. Among a hundred lights, three others
+// on average show the same five steps as a given light; the same eight, one other does four
+// times in ten. (It was five at first. On the walk of 20 Dec, done in 73 seconds, a dot in view
+// for 1.4 seconds showed five steps that fit six lights, lay near where light 57 was looked
+// for, and was read as 57: the light was marked as placed, 8 cm from its bulb, which the camera
+// first saw two seconds later. Gone through again, that walk and five others place every light
+// as soon with eight as with five, to within a second; on that walk five of the seven dots
+// read on a hint that were not their light's bulb are read so no more.)
+const HINTED = 8;
+const BEATEN = 2;
 
 // code: which pattern the lights are blinking (pattern.js). The first walks were filmed with
 // 'paired', and a recording that does not say is one of those.
