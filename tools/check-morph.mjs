@@ -10,7 +10,11 @@
 //   - Rising layers rise and Sinking layers sink;
 //   - in every whole-tree pattern the colours join up round the back, and all but the one with a
 //     dark band light every light;
-//   - laid flat, Quarters is a pinwheel of four fields, not the whole tree one colour at a time.
+//   - laid flat, Quarters is a pinwheel of four fields, not the whole tree one colour at a time;
+//   - what one pattern has moved is not left to the next: a pattern that stands still, reached
+//     from one that travels, scatters its lights, turns and changes colour, is the picture it is
+//     when started afresh; Quarters after Twinkle is four clean fields; Fire after the Lighthouse
+//     is as much alight as Fire; Fireworks and the Fountain after Snow are as they are alone.
 //
 //   node tools/check-morph.mjs
 import { createEngine } from '../public/fx-core.js';
@@ -40,7 +44,7 @@ const at = (p, more = {}) => {
 };
 
 // Plays a pattern on some lights and gives the frame at each of `moments` (seconds), as arrays
-// of [r, g, b]. `during(seconds)` may give other dial settings for a while.
+// of [r, g, b]. `during(seconds)` may give other dial settings for a while, or a whole other pattern.
 function play(lights, pattern, moments, { flat = false, during = null } = {}) {
   const engine = createEngine(EFFECTS);
   engine.setLights({ pos: Float32Array.from(lights.flat()), ok: new Uint8Array(lights.length).fill(1), strings: [lights.length], flat });
@@ -51,13 +55,36 @@ function play(lights, pattern, moments, { flat = false, during = null } = {}) {
     let out = null;
     while (now / 1000 < moment || !out) {
       now += 1000 / 30;
-      const genes = during?.(now / 1000) ?? pattern.genes;
-      out = engine.render(now, { palette: 'own', speed: 1, size: 1, genes, mix: pattern.mix });
+      const other = during?.(now / 1000) ?? pattern;
+      out = engine.render(now, { palette: 'own', speed: 1, size: 1, genes: other.genes || other, mix: other.mix || pattern.mix });
     }
     frames.push(Array.from({ length: lights.length }, (_, i) => [out[i * 3], out[i * 3 + 1], out[i * 3 + 2]]));
   }
   return frames;
 }
+// A pattern watched from `from` to `to` seconds, after `first` (if any) has played for `lead`
+// seconds: how much of the lights is lit on average, how bright they are, how much the share lit
+// swings from frame to frame (sparks that go off together swing it a great deal), and how high
+// up, on average, the light is.
+function watched(lights, pattern, from, to, first = null, lead = 0) {
+  const frames = play(lights, pattern, Array.from({ length: Math.round((to - from) * 30) }, (_, k) => from + k / 30), { during: (s) => (first && s < lead ? first : null) });
+  let lit = 0, bright = 0, high = 0, weight = 0;
+  const shares = frames.map((frame) => {
+    let here = 0;
+    frame.forEach((c, i) => {
+      const top = Math.max(...c) / 255;
+      here += (top > 0.16) / frame.length;
+      bright += top / frame.length / frames.length;
+      high += top * lights[i][1];
+      weight += top;
+    });
+    lit += here / frames.length;
+    return here;
+  });
+  const swing = Math.sqrt(shares.reduce((s, v) => s + (v - lit) ** 2, 0) / shares.length);
+  return { lit, bright, swing, high: weight ? high / weight : 0 };
+}
+const told = (w) => `${(w.lit * 100).toFixed(0)}% lit, brightness ${w.bright.toFixed(2)}, swinging ${(w.swing * 100).toFixed(1)}%, height ${w.high.toFixed(2)}`;
 const apart = (a, b) => Math.max(...a.map((c, i) => Math.max(...c.map((v, k) => Math.abs(v - b[i][k])))));
 const key = (c) => c.join(',');
 // The fields met going once round the lights in the order given: how many, and in which colours.
@@ -157,6 +184,30 @@ const WHITE = '255,255,255';
   const [frame] = play(flat, at(preset('quarters'), { edge: 1 }), [4], { flat: true });
   const f = fields(frame, order);
   say(f.n === 4 && f.colours.length === 2, 'Quarters on lights laid flat', `${f.n} fields round the middle of the picture, in ${f.colours.length} colours`);
+}
+
+// What one pattern has moved must not be left to the next.
+{
+  // A pattern that stands still, and one like it that travels, scatters its lights, turns its
+  // bands and changes colour.
+  const still = at(preset('rise'), { x: 0.5, y: 0.3, speed: 0, depth: 0.9, width: 0.4, tint: 0.5 });
+  const busy = at(preset('rise'), { x: 0.5, y: 0.3, speed: 0.4, scatter: 0.6, turn: 0.05, cycle: 0.05, depth: 0.9, width: 0.4, tint: 1 });
+  const [alone] = play(cone, still, [20]);
+  const [after] = play(cone, still, [20], { during: (s) => (s < 12 ? busy : null) });
+  const off = apart(alone, after);
+  const wrong = alone.filter((c, i) => Math.max(...c.map((v, k) => Math.abs(v - after[i][k]))) > 8).length;
+  say(off <= 3, 'a pattern that stands still, after one that travels, scatters, turns and changes colour', `eight seconds on, ${wrong} of ${N} lights are not as they are in the pattern started afresh; the most any differs is ${off} of 255`);
+
+  const [frame] = play(cone, at(preset('quarters'), { edge: 1 }), [20], { during: (s) => (s < 12 ? preset('twinkle') : null) });
+  const f = fields(frame, round);
+  say(f.n === 4 && f.colours.length === 2, 'Quarters after Twinkle', `${f.n} fields round the tree in ${f.colours.length} colours`);
+
+  const near = (a, b, by) => Math.abs(a.lit - b.lit) <= by && Math.abs(a.bright - b.bright) <= by && Math.abs(a.swing - b.swing) <= by / 2 && Math.abs(a.high - b.high) <= by * 2;
+  for (const [name, id, before, by] of [['Fire after the Lighthouse', 'fire', 'lighthouse', 0.06], ['Fireworks after Snow', 'fireworks', 'snow', 0.06], ['the Fountain after Snow', 'fountain', 'snow', 0.06]]) {
+    const fresh = watched(cone, preset(id), 20, 50);
+    const worn = watched(cone, preset(id), 20, 50, preset(before), 12);
+    say(near(fresh, worn, by), name, `${told(worn)}; started afresh: ${told(fresh)}`);
+  }
 }
 
 console.log(failed ? `${failed} FAILED` : 'all ok');

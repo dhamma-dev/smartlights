@@ -275,6 +275,8 @@ export const PRESETS = [
 const COPY_SPEED = [1, 0.7778, 0.6111]; // each copy keeps its own pace, so they never fall into step
 const COPY_START = [0, 2, 4];
 const EASE = 0.22; // seconds for the dials to settle on new values, so a change never jumps
+const SETTLE = 0.5; // seconds for what a dial has moved to come back, once the dial is at rest
+const STILL = 0.004; // a dial that moves things slower than this (cycles a second) is at rest
 const MOTES = 48; // the most sparks there can be
 const POUR = 6.5; // how fast a spark pours its colour into the flow
 const MARBLES = 12; // the most marbles there can be
@@ -335,10 +337,36 @@ export function makeMorph(L) {
   let started = false;
   // Everything that moves is added up frame by frame, so that changing a dial changes how fast
   // it goes from here on, not where it has got to.
+  //
+  // But what a dial has moved must not outlast the dial. A pattern that stands still is drawn
+  // where its dials put it, a pattern with no Scatter has its lights in step, one with no Colour
+  // drift shows the colours it names: if the last pattern's travels were left standing, a flame
+  // would sit wherever the lighthouse's beam had got to, and every pattern after a twinkling one
+  // would twinkle, light by light, for good. So each of these is kept as a place in its own cycle
+  // (a whole cycle on looks the same), and when the dial that moves it is at rest it comes back,
+  // over half a second, to where a pattern started afresh would have it.
   const acc = {
-    travel: 0, tintTravel: 0, lag: 0, tintLag: 0, swing: 0, heading: 0, churn: 0, lift: 0, cycle: 0, swap: 0, spark: 0,
-    life: 0, lifeVar: 0, fall: 0, orbit: 0, wander: 0, blink: 0, flow: 0, tide: 0, ripple: 0,
+    swing: 0, heading: 0, churn: 0, lift: 0, cycle: 0, swap: 0, spark: 0,
+    life: 0, wander: 0, blink: 0, flow: 0, tide: 0, ripple: 0,
   };
+  // How far round their cycle the bands have got: each copy by itself (they keep their own pace),
+  // and each light on top of that (Scatter lets every light go at its own pace). With each, the
+  // whole cycles gone by, which the colours count (one band's colour differs from the next), and
+  // what the colours are out by since Colour bands was last changed.
+  const travel = new Float64Array(3);
+  const turns = new Float64Array(3);
+  const slip = new Float64Array(3);
+  const spreadOf = Float64Array.from({ length: n }, (_, i) => (rnd2[i] - 0.5) * 0.9);
+  const lagAt = [0, 1, 2].map(() => new Float64Array(n));
+  const lagTurns = [0, 1, 2].map(() => new Float64Array(n));
+  const lagSlip = [0, 1, 2].map(() => new Float64Array(n));
+  let strayed = false; // some light is out of step with its copy
+  let tintWas = null;
+  // And each spark: how far out of step with the rest its life is, how far it has drifted up or
+  // down, and how far round the middle it has gone.
+  const lifeAt = new Float64Array(MOTES);
+  const fallAt = new Float64Array(MOTES);
+  const orbitAt = new Float64Array(MOTES);
   // Each spark's own fixed random numbers, and the way it is thrown.
   const lot = Array.from({ length: MOTES }, (_, k) => Array.from({ length: 13 }, (_, j) => hash(k, j, 41)));
   // A place of its own for each: at one of the lights, give or take, so that however the lights
@@ -513,22 +541,115 @@ export function makeMorph(L) {
     const life = Math.max(0.3, g[G.life]);
     const smear = g[G.smear];
 
-    const moved = g[G.speed] * (1 - swing) * dt;
-    acc.travel += moved;
-    acc.tintTravel += tint * moved;
-    acc.lag += moved * scatter;
-    acc.tintLag += tint * moved * scatter;
+    // How much of the way back something goes this frame, when the dial moving it is at `rate`.
+    const settle = 1 - Math.exp(-f.real / SETTLE);
+    const back = (rate, least = STILL) => settle * clamp01(1 - Math.abs(rate) / least);
+    const drive = g[G.speed] * (1 - swing);
+    const moved = drive * dt;
+    const still = back(drive);
+    const inStep = back(drive * scatter, STILL / 4);
+    // Changing Colour bands must not spin the colours, so what the change would have turned them
+    // by is taken off again (`slip`), and let go of once the dial has stopped.
+    const tintBy = tintWas === null ? 0 : tint - tintWas;
+    tintWas = tint;
+    const trued = settle * clamp01(1 - Math.abs(tintBy) / (0.05 * f.real + 1e-9));
+    let stray = 0;
+    for (let c = 0; c < 3; c++) {
+      const step = moved * COPY_SPEED[c];
+      slip[c] += tintBy * (travel[c] - turns[c]);
+      travel[c] += step;
+      const whole = Math.round(travel[c]);
+      if (whole) {
+        travel[c] -= whole;
+        turns[c] -= whole;
+      }
+      if (still > 0) {
+        // Standing still: back to where it is drawn, and the cycles gone by are forgotten.
+        slip[c] += tint * turns[c];
+        turns[c] = 0;
+        travel[c] -= travel[c] * still;
+      }
+      slip[c] -= Math.round(slip[c]);
+      slip[c] -= slip[c] * trued;
+      const far = step * scatter;
+      if (far !== 0) strayed = true;
+      if (!strayed) continue;
+      const at = lagAt[c];
+      const gone = lagTurns[c];
+      const offs = lagSlip[c];
+      for (let i = 0; i < n; i++) {
+        let m = at[i];
+        let k = gone[i];
+        let e = offs[i] + tintBy * (m - k);
+        m += far * spreadOf[i];
+        const whole = Math.round(m);
+        if (whole) {
+          m -= whole;
+          k -= whole;
+        }
+        if (inStep > 0) {
+          // Nothing is scattering the lights: back into step.
+          e += tint * k;
+          k = 0;
+          m -= m * inStep;
+        }
+        e -= Math.round(e);
+        e -= e * trued;
+        at[i] = m;
+        gone[i] = k;
+        offs[i] = e;
+        stray = Math.max(stray, Math.abs(m) + Math.abs(e) + Math.abs(k));
+      }
+    }
+    if (strayed && stray < 1e-7) {
+      strayed = false;
+      for (let c = 0; c < 3; c++) {
+        lagAt[c].fill(0);
+        lagTurns[c].fill(0);
+        lagSlip[c].fill(0);
+      }
+    }
     acc.swing += TAU * g[G.speed] * dt;
     acc.heading += TAU * g[G.turn] * dt;
+    const facing = back(g[G.turn], STILL / 2);
+    if (facing > 0) {
+      acc.heading -= TAU * Math.round(acc.heading / TAU);
+      acc.heading -= acc.heading * facing;
+    }
     acc.churn += g[G.churn] * dt;
     acc.lift += g[G.lift] * dt;
     acc.cycle += g[G.cycle] * dt;
+    const named = back(g[G.cycle], STILL / 2);
+    if (named > 0) {
+      acc.cycle -= Math.round(acc.cycle);
+      acc.cycle -= acc.cycle * named;
+    }
     acc.swap += swap * dt;
     acc.spark += dt;
     acc.life += dt / life;
-    acc.lifeVar += (dt / life) * (1 - sync);
-    acc.fall += g[G.fall] * dt;
-    acc.orbit += g[G.orbit] * dt;
+    {
+      const aged = (dt / life) * (1 - sync) * 0.6;
+      const fell = g[G.fall] * dt;
+      const went = g[G.orbit] * dt;
+      const together = back(1 - sync, 0.02);
+      const levelled = back(g[G.fall]);
+      const centred = back(g[G.orbit]);
+      for (let k = 0; k < MOTES; k++) {
+        const h = lot[k];
+        lifeAt[k] += aged * (h[0] - 0.5);
+        if (together > 0) {
+          // Sparks that go off together: whole lives out of step are dropped, the rest made up.
+          lifeAt[k] -= Math.round(lifeAt[k]);
+          lifeAt[k] -= lifeAt[k] * together;
+        }
+        fallAt[k] += fell * (0.6 + 0.8 * h[5]);
+        fallAt[k] -= 2.7 * Math.round(fallAt[k] / 2.7); // (it comes round again at the far side)
+        if (levelled > 0) fallAt[k] -= fallAt[k] * levelled;
+        orbitAt[k] += went * (0.6 + 0.8 * h[7]);
+        orbitAt[k] -= Math.round(orbitAt[k]);
+        if (centred > 0) orbitAt[k] -= orbitAt[k] * centred;
+      }
+    }
     acc.wander += dt * 0.25;
     acc.blink += dt;
     acc.flow += dt;
@@ -577,8 +698,6 @@ export function makeMorph(L) {
         const r1 = L.rnd[i];
         const k = L.k[i];
         const mine = scatter * r1 + shift + k * along + L.u[i] * span;
-        const lag = acc.lag * (rnd2[i] - 0.5) * 0.9;
-        const tintLag = acc.tintLag * (rnd2[i] - 0.5) * 0.9;
         let hue0 = hueBase + strand * L.str[i] + k * hueAlong;
         let dip = 1;
         if (pick > 0.001) {
@@ -632,8 +751,9 @@ export function makeMorph(L) {
             hue += Y * hueY + R * hueOut;
           }
           const swung = reach * Math.sin(acc.swing * pace + COPY_START[c]);
-          const move = (acc.travel + lag) * pace + swung;
-          const tintMove = (acc.tintTravel + tintLag) * pace + tint * swung;
+          const move = travel[c] + (strayed ? lagAt[c][i] : 0) + swung;
+          const counted = turns[c] + (strayed ? lagTurns[c][i] : 0); // whole cycles gone by, which `move` leaves out
+          const slid = slip[c] + (strayed ? lagSlip[c][i] : 0);
           for (let v = 0; v < 2; v++) {
             const part = share * (v ? armsMix : 1 - armsMix);
             if (part < 0.002) continue;
@@ -663,7 +783,7 @@ export function makeMorph(L) {
               band *= hollow;
             }
             const lit = 1 - depth + depth * band;
-            let p = tint * (base + arm - shift) - tintMove + hue; // (Shift slides the bands, not their colours.)
+            let p = tint * (base + arm - shift - move + counted) + slid + hue; // (Shift slides the bands, not their colours.)
             if (blocky > 0.001) {
               // In blocks: which block of its band this light is in, counted from the first band
               // on, is its colour. A block is centred on the band's peak, so with one block to a
@@ -681,7 +801,7 @@ export function makeMorph(L) {
                   block += k * k * (3 - 2 * k) - 1;
                 }
               }
-              let turn = (tint * block) / blockN + hue - p;
+              let turn = tint * (block / blockN + counted) + slid + hue - p;
               turn -= Math.round(turn); // the short way round the colours
               p += turn * blocky;
             }
@@ -1057,7 +1177,7 @@ export function makeMorph(L) {
       const source = middleAt(sourceY);
       for (let k = 0; k < Math.min(MOTES, Math.ceil(many)); k++) {
         const h = lot[k];
-        const turnNo = acc.life + acc.lifeVar * (h[0] - 0.5) * 0.6 + h[1] * (1 - sync);
+        const turnNo = acc.life + lifeAt[k] + h[1] * (1 - sync);
         const go = Math.floor(turnNo);
         const u = turnNo - go;
         const age = u * life;
@@ -1076,7 +1196,7 @@ export function makeMorph(L) {
         y += (home[1] - y) * spread;
         z += (home[2] - z) * spread;
         // Drifting up or down, coming round again at the far side.
-        y += acc.fall * (0.6 + 0.8 * h[5]);
+        y += fallAt[k];
         y = ((((y + 1.35) % 2.7) + 2.7) % 2.7) - 1.35;
         // Thrown, slowing as it goes, and pulled down.
         if (fling > 0.001 || weight > 0.001) {
@@ -1096,7 +1216,7 @@ export function makeMorph(L) {
           y += noise(t, k + 40) * wander;
           z += noise(t, k + 80) * wander * L.depth;
         }
-        const round = acc.orbit * TAU * (0.6 + 0.8 * h[7]);
+        const round = orbitAt[k] * TAU;
         if (round) {
           const c = Math.cos(round);
           const s = Math.sin(round);
