@@ -35,6 +35,8 @@
     </div>
 
     <div id="panel">
+      <div id="notice" class="row" hidden><p class="grow"></p><button>OK</button></div>
+      <p id="shared" hidden></p>
     <section class="tab" data-for="calibrate">
       <div class="row">
         <button id="btn-camera" class="primary">Start camera</button>
@@ -45,6 +47,7 @@
       </div>
       <progress id="progress" value="0" max="1"></progress>
       <p id="status">Start the camera, then tap New scan and move steadily round the lights while they blink red and blue. Each turns green, on the lights themselves and on screen, once it has been placed. Tap Finish when the ones you can get to are green: the scan is saved as a map of its own, and never takes the place of another. Even a step or two to the side is enough for a map in 3D; from one spot the lights are kept flat, as seen from there.</p>
+      <p id="about"></p>
     </section>
 
     <section class="tab" data-for="draw">
@@ -65,6 +68,7 @@
         <button id="fill">Fill</button>
         <button id="clear">Clear</button>
         <label class="file">Image<input id="image" type="file" accept="image/*"></label>
+        <button id="ink-back" hidden>Bring back my drawing</button>
       </div>
       <div class="row" id="fx-groups">
         <button data-effect="none">Off</button>

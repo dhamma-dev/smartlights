@@ -4,6 +4,7 @@
 .claude
 node_modules
 tools
+docs
 README.md
 compose.yaml
 Dockerfile
@@ -11,8 +12,9 @@ Dockerfile
 .DS_Store
 # What a running server saves: these belong to the machine it ran on, not to the image.
 .cert
-calibration.json
+calibration.json*
+scan-copies
 recordings
 captures
-.last-play-*.json
+.last-play-*
 *.MOV

@@ -24,8 +24,11 @@
 // All of it is gone through with each of the two blink patterns (pattern.js): the one the lights
 // blink now, and the one the first walks were filmed with, whose recordings are still gone through.
 //
-//   node tools/check-newscan.mjs
+//   node tools/check-newscan.mjs        everything, the four paces side by side: about 20 seconds
+//   node tools/check-newscan.mjs 3      only the third of them
 
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { makePattern } from '../public/pattern.js';
 import { createFollower } from '../public/follow.js';
 import { weave, weaveStill, asLayout, keepPlaced } from '../public/weave.js';
@@ -209,13 +212,28 @@ function unlikePairs() {
 let failed = false;
 // Each pattern at the ordinary pace, and the one in use with the camera at 60 pictures a second
 // and shorter steps ("Faster": five pictures to a step; and four, which is tighter than it uses).
-for (const [code, rate, hold] of [['even', 30, 130], ['paired', 30, 130], ['even', 60, 83], ['even', 60, 66]]) {
+const PACES = [['even', 30, 130], ['paired', 30, 130], ['even', 60, 83], ['even', 60, 66]];
+const only = Number(process.argv[2]) || 0;
+if (!only) {
+  // Each in a program of its own, all at once; what they say is told in order.
+  const said = await Promise.all(PACES.map((_, n) => new Promise((done) => {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), String(n + 1)]);
+    let text = '';
+    for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (text += d));
+    child.on('close', (exit) => done({ text, exit }));
+  })));
+  for (const { text } of said) process.stdout.write(text);
+  process.exit(said.some(({ exit }) => exit !== 0) ? 1 : 0);
+}
+for (const [n, [code, rate, hold]] of PACES.entries()) {
+if (n + 1 > only) break;
+const passing = n + 1 < only; // (the walks before are made too, only to use up the same chances)
 CODE = code;
 RATE = rate;
 HOLD = hold;
 ({ steps: STEPS, shows } = makePattern(COUNT, CODE));
 const unlike = unlikePairs();
-console.log(`the "${CODE}" pattern, ${STEPS} steps a round, ${RATE} pictures a second, steps of ${HOLD} ms:`);
+if (!passing) console.log(`the "${CODE}" pattern, ${STEPS} steps a round, ${RATE} pictures a second, steps of ${HOLD} ms:`);
 for (const [label, options, least, allow = {}] of [
   // (A light or two may come out on its glint, 4 cm from the bulb, where the bulb's own dot was
   // swapped with others too often to be read: hence "worst under 5".)
@@ -242,6 +260,7 @@ for (const [label, options, least, allow = {}] of [
   ['six short looks with the camera swung away between them, and four sliding glints of the sun to every bulb', { seconds: 48, looks: 6, sunny: true }, 57, { typical: 0.12, spot: 2 }],
 ]) {
   const { follower, cameras } = walk(options);
+  if (passing) continue;
   const read = follower.read();
   let job = follower.sightings((4 * RATE) / 30);
   if (options.misfit) job = withMisfit(job, cameras, options.misfit);
@@ -315,6 +334,7 @@ for (const [label, options, least, allow = {}] of [
 {
   const label = 'the phone held in one place and turned across the tree and back, for 30 seconds';
   const { follower, cameras } = walk({ seconds: 30, spot: true });
+  if (passing) continue;
   const read = follower.read();
   const job = follower.sightings((4 * RATE) / 30);
   let placed = 0;
@@ -376,7 +396,7 @@ for (const [label, options, least, allow = {}] of [
 // the earlier one the same lights at another size and origin, with one of the three put where
 // the wire to its neighbours could not reach, and two of the others moved 20 cm (lights do come
 // out wrong in a map made during the walk; they must not spoil how the two maps are laid together).
-{
+if (only === PACES.length) {
   const at = (p) => [0.5 * p[0] + 3, 0.5 * p[1] - 1, 0.5 * p[2] + 2];
   const before = lights.map((p, i) => ({ at: i === 31 ? at([p[0] + 0.3, p[1], p[2]]) : i === 5 || i === 44 ? at([p[0], p[1] + 0.2, p[2]]) : at(p), seen: 9, how: i === 50 ? 'guessed' : 'seen' }));
   const after = lights.map((p, i) => ({ at: [10, 11, 31, 50].includes(i) ? [0, 0, 0] : p, seen: 9, how: [10, 11, 31, 50].includes(i) ? 'guessed' : 'seen' }));

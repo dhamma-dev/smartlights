@@ -66,6 +66,7 @@ export function createMorph({ root, saved, change, save }) {
   let plain = { genes: GENES.map((g) => g.usual), mix: [['rainbow', 1]] }; // the pattern, before nudges
   let mixed = null; // and after: what is shown
   let trip = null; // on the way to a tapped dot: { from, to, x, y, t, time }
+  let given = null; // a pattern chosen on another phone, which no spot on this map need stand for: { genes, mix, drifting }
   let fresh = true; // something changed: work the pattern out again
   let saving = 0;
   const later = () => {
@@ -89,6 +90,10 @@ export function createMorph({ root, saved, change, save }) {
       plain = stir([[trip.from, 1 - k], [points[trip.to], k]]);
       parts = [{ at: trip.to, share: k }];
       said = `Turning into ${points[trip.to].name}: ${Math.round(k * 100)}%`;
+    } else if (given) {
+      plain = { genes: given.genes, mix: given.mix };
+      parts = [];
+      said = given.drifting ? 'Drifting, as begun on another phone' : 'As it was last set';
     } else {
       parts = blendAt(points.map((p) => p.at), m.x, m.y);
       plain = stir(parts.map((p) => [points[p.at], p.share]));
@@ -109,6 +114,7 @@ export function createMorph({ root, saved, change, save }) {
   // comes as it is: any dials nudged by hand go back, turning with the rest.
   function head(to, time) {
     trip = { from: mixed || plain, to, x: m.x, y: m.y, t: 0, time };
+    given = null;
     m.tweak = {};
     fresh = true;
   }
@@ -289,7 +295,7 @@ export function createMorph({ root, saved, change, save }) {
     finger = { from: at, dragged: false, dot: dotNear(at) };
     // A touch on empty map takes the ring there; a touch on a dot waits to see if it is a tap.
     if (finger.dot < 0) {
-      trip = null;
+      trip = given = null;
       aim = at;
     }
   });
@@ -298,7 +304,7 @@ export function createMorph({ root, saved, change, save }) {
     const at = spot(e);
     if (Math.hypot(at.x - finger.from.x, at.y - finger.from.y) * side > 7) finger.dragged = true;
     if (finger.dragged) {
-      trip = null;
+      trip = given = null;
       aim = at;
     }
   });
@@ -317,7 +323,7 @@ export function createMorph({ root, saved, change, save }) {
   let walked = '';
   function setDrift(on) {
     if (on) {
-      trip = aim = null;
+      trip = aim = given = null;
       m.drift = { seed: Math.floor(Math.random() * 1e6), t0: Date.now(), from: { x: m.x, y: m.y, genes: plain.genes, mix: plain.mix } };
     } else if (walk) {
       // Stopped on the way somewhere: carry on to there, and stop.
@@ -366,6 +372,7 @@ export function createMorph({ root, saved, change, save }) {
     trip = null;
     m.kept.push({ name, x: m.x, y: m.y, genes: mixed.genes, mix: mixed.mix });
     m.tweak = {};
+    given = null;
     gather();
     fresh = true;
   };
@@ -425,10 +432,27 @@ export function createMorph({ root, saved, change, save }) {
       const at = points.findIndex((q) => q.id === to || q.name === to);
       if (at < 0) return;
       if (atOnce) {
-        trip = null;
+        trip = given = null;
         [m.x, m.y] = points[at].at;
         fresh = true;
       } else head(at, TAP_S);
+    },
+    // Show a pattern as another phone (or this one, before its page was opened afresh) has set it.
+    // If it is one of the dots, the ring goes there; otherwise it stays, and the pattern is shown
+    // until something is done on this screen.
+    show(pattern, drifting = false) {
+      const same = (a, b) => a.genes.length === b.genes.length && a.genes.every((v, k) => Math.abs(v - b.genes[k]) < 0.002) &&
+        a.mix.length === b.mix.length && a.mix.every(([id, w], k) => id === b.mix[k][0] && Math.abs(w - b.mix[k][1]) < 0.02);
+      const it = { genes: Array.from(pattern.genes), mix: pattern.mix, drifting };
+      if (!walk && !trip && !drifting && mixed && same(mixed, it)) return; // it is what this screen has already
+      walk = trip = aim = m.drift = null;
+      driftBtn.classList.remove('on');
+      m.tweak = {};
+      const dot = drifting ? null : points.find((p) => same({ genes: Array.from(p.genes), mix: p.mix }, it));
+      given = dot ? null : it;
+      if (dot) [m.x, m.y] = dot.at;
+      fresh = false;
+      work();
     },
     points: () => points,
     state: m,

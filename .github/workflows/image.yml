@@ -1,6 +1,6 @@
 name: Container image
 
-# Builds the server as a container image, tries it, and publishes it to GitHub's registry:
+# Builds the server as a container image, checks it, tries it, and publishes it to GitHub's registry:
 #
 #   ghcr.io/<owner>/smartlights:latest          the branch the phone app is run from (splat-capture)
 #   ghcr.io/<owner>/smartlights:<branch name>   each branch as it stands
@@ -10,7 +10,7 @@ name: Container image
 on:
   push:
     branches: [main, splat-capture]
-    paths-ignore: ['README.md', 'compose.yaml', 'tools/**']
+    paths-ignore: ['README.md', 'compose.yaml', 'docs/**']
   workflow_dispatch:
 
 permissions:
@@ -37,6 +37,10 @@ jobs:
           tags: smartlights:try
           build-args: BUILD=${{ github.sha }}
           cache-from: type=gha
+
+      # The checks (tools/check-*.mjs), run with the very Node and openssl the image has.
+      - name: Check it
+        run: docker run --rm -v "$PWD:/src" -w /src --entrypoint node smartlights:try tools/check-all.mjs
 
       # With a controller address where nothing answers, as when the lights are switched off.
       - name: Try it

@@ -79,38 +79,26 @@ async function getJSON(url) {
   return (await fetch(url)).json();
 }
 
-// Only one device drives the lights at a time (see the server). This device asks to take over when
-// its user touches the page or calibrates; if another has taken over since, it stands down.
+// The server knows what the lights are doing, and every phone with this page open goes by it: see
+// "one truth", further down. A device asks to take over only when its user changes something.
 let me = localStorage.getItem('device');
 if (!me) localStorage.setItem('device', (me = Math.random().toString(36).slice(2)));
-let take = false;
-let stoodDown = false;
-for (const type of ['pointerdown', 'keydown', 'change']) {
-  document.addEventListener(type, () => {
-    take = true;
-    if (stoodDown) {
-      stoodDown = false;
-      state.dirty = true;
-      $('#draw-status').textContent = '';
-      refresh();
-    }
-  }, true);
-}
+const session = Math.random().toString(36).slice(2); // this opening of the page
+let take = false; // whether the next thing sent takes the lights from another device
+for (const type of ['pointerdown', 'keydown', 'change']) document.addEventListener(type, () => (take = true), true);
 
-// made: for a frame of an effect, when it was made (performance.now()). The server shows those a
-// fixed moment after they were made, so they come out evenly however unevenly they arrive.
+// A flash for the camera: buf alone, as it is to be shown. A picture for people (a drawing, black
+// for "Off", music) comes with `made`, when it was made (performance.now()), and its `kind`: the
+// server shows those a fixed moment after they were made, so they come out evenly however
+// unevenly they arrive, and dims them, so they are sent at full brightness.
 let sentN = 0; // everything sent to drive the lights is numbered, so the server can tell what came first
-async function sendFrame(buf, made) {
-  const headers = { 'X-Client': me, 'X-N': String(++sentN) };
-  if (made !== undefined) headers['X-T'] = made.toFixed(1);
+async function sendFrame(buf, made, kind) {
+  const headers = { 'X-Client': me, 'X-Key': `${me}:${session}`, 'X-N': String(++sentN) };
+  if (made !== undefined) Object.assign(headers, { 'X-T': made.toFixed(1), 'X-Kind': kind, 'X-Brightness': String(state.brightness) });
   if (take || state.busy) headers['X-Take'] = '1';
   const res = await fetch('/api/frame', { method: 'POST', body: buf, headers });
   if (res.ok) take = false;
-  if (res.status === 423) {
-    const err = new Error('Another device is driving the lights. Tap anywhere here to take over.');
-    err.stoodDown = true;
-    throw err;
-  }
+  if (res.status === 423) throw Object.assign(new Error('Another phone has the lights.'), { stoodDown: true });
   if (res.status === 400) throw new Error('The number of lights changed. Map them again on the Calibrate tab.');
 }
 
@@ -465,6 +453,7 @@ async function runPaint(motion) {
     scanMark.clear();
     shownPlaced = [-1, '', null];
     state.busy = false;
+    speakUp(); // (the lights were blinking: say again what they should show)
     simCamera()?.only?.(false);
     simCamera()?.walk?.(false);
     state.scanning = false;
@@ -757,6 +746,7 @@ function showGroup(id) {
     b.classList.toggle('on', e.id === state.effect);
     b.onclick = () => {
       setShuffle(false);
+      picks++;
       setEffect(e.id);
     };
     return b;
@@ -936,6 +926,7 @@ function sample() {
 async function resync() {
   const config = await getJSON('/api/config').catch(() => null);
   if (!config || config.count === state.count) return;
+  speakUp();
   state.count = config.count;
   state.strings = config.strings;
   state.viewId = null;
@@ -959,28 +950,35 @@ const ABREAST = 4;
 let sending = 0;
 let waiting = null;
 let mending = false;
-async function push(buf, made = performance.now()) {
+async function push(buf, kind, made = performance.now()) {
   if (sending >= ABREAST || mending) {
-    waiting = { buf, made };
+    waiting = { buf, kind, made };
     return;
   }
   sending++;
   try {
-    await sendFrame(buf, made);
+    await sendFrame(buf, made, kind);
   } catch (err) {
-    $('#draw-status').textContent = err.message;
-    if (err.stoodDown) stoodDown = true;
-    else if (!mending) {
-      mending = true;
-      await resync();
-      mending = false;
+    if (err.stoodDown) standDown();
+    else {
+      $('#draw-status').textContent = err.message;
+      // (Not got there: once more in a moment.)
+      setTimeout(() => {
+        shown = null;
+        state.dirty = true;
+      }, 1000);
+      if (!mending) {
+        mending = true;
+        await resync();
+        mending = false;
+      }
     }
   }
   sending--;
   if (waiting && !mending) {
     const next = waiting;
     waiting = null;
-    push(next.buf, next.made);
+    push(next.buf, next.kind, next.made);
   }
 }
 
@@ -990,7 +988,6 @@ async function push(buf, made = performance.now()) {
 // (player.js). This device says what to play and goes on drawing the same effect for itself, as
 // the dots on screen. Two things stay with this device, which then sends the frames itself:
 // effects driven by the microphone, and a drawing with no effect under it.
-const session = Math.random().toString(36).slice(2);
 const b64 = (bytes) => {
   let s = '';
   for (let i = 0; i < bytes.length; i += 4096) s += String.fromCharCode(...bytes.subarray(i, i + 4096));
@@ -1001,7 +998,6 @@ let placedN = 0;
 let asked = null; // what the server was last asked to play, and has agreed to
 let asking = false;
 let askedAt = 0;
-let checkedAt = 0;
 let sent = { lights: null, glyphs: null, points: null }; // which layout, letters and map of patterns the server already has
 let inkWas = new Uint8Array(0);
 let inkText = null;
@@ -1019,9 +1015,31 @@ function serve(out, cover) {
     inkWas = drawing;
     inkText = any ? b64(drawing) : null;
   }
+  const want = wantNow();
+  const wanted = JSON.stringify(want);
+  const is = standing();
+  if (asking) return;
+  // (Picking what is showing already is said too: another phone may have changed it a moment ago.)
+  if (wanted === asked && is.picks === basis.picks) {
+    basis = is;
+    return;
+  }
+  if (now - askedAt < 100) return; // a slider being dragged: ten changes a second is plenty
+  askedAt = now;
+  asking = true;
+  waiting = null;
+  ask(want, wanted, is).catch((err) => {
+    asked = null;
+    if (err.stoodDown) standDown();
+    else $('#draw-status').textContent = err.message;
+  }).finally(() => (asking = false));
+}
+
+// What the server should be playing, by this page.
+function wantNow() {
   // A drifting pattern is not sent dial by dial: the server is told of the walk, and takes it too.
   const drift = state.effect === 'morph' ? morph.drift : null;
-  const want = {
+  return {
     effect: state.effect,
     settings: drift ? { ...settingsNow(), genes: null, mix: null, drift } : settingsNow(),
     brightness: state.brightness,
@@ -1030,30 +1048,9 @@ function serve(out, cover) {
     pointsKey: drift ? `${me}:${session}:${morph.pointsN}` : undefined,
     ink: inkText,
   };
-  const wanted = JSON.stringify(want);
-  if (asking) return;
-  if (wanted === asked) {
-    // Now and then, see that the server is still playing it (it may have been restarted).
-    if (now - checkedAt < 4000) return;
-    checkedAt = now;
-    asking = true;
-    getJSON('/api/play').then((there) => {
-      if (there.key !== `${me}:${session}`) asked = null;
-    }).catch(() => {}).finally(() => (asking = false));
-    return;
-  }
-  if (now - askedAt < 100) return; // a slider being dragged: ten changes a second is plenty
-  askedAt = checkedAt = now;
-  asking = true;
-  waiting = null;
-  ask(want, wanted).catch((err) => {
-    asked = null;
-    $('#draw-status').textContent = err.message;
-    if (err.stoodDown) stoodDown = true;
-  }).finally(() => (asking = false));
 }
 
-async function ask(want, wanted) {
+async function ask(want, wanted, is) {
   const full = () => ({
     ...want, key: `${me}:${session}`,
     lights: want.lightsKey === sent.lights ? undefined : {
@@ -1067,30 +1064,236 @@ async function ask(want, wanted) {
     const headers = { 'Content-Type': 'application/json', 'X-Client': me, 'X-N': String(++sentN) };
     if (take) headers['X-Take'] = '1';
     const res = await fetch('/api/play', { method: 'POST', headers, body: JSON.stringify(full()) });
-    if (res.status === 423) {
-      const err = new Error('Another device is driving the lights. Tap anywhere here to take over.');
-      err.stoodDown = true;
-      throw err;
-    }
+    if (res.status === 423) throw Object.assign(new Error('Another phone has the lights.'), { stoodDown: true });
     if (!res.ok) {
       await resync();
       return;
     }
     take = false;
-    const { need } = await res.json();
+    const { need, rev: at } = await res.json();
     if (!need.length) {
+      rev = at;
       sent = { lights: want.lightsKey, glyphs: want.glyphsKey, points: want.pointsKey || sent.points };
       asked = wanted;
+      basis = is;
       return;
     }
     sent = { lights: null, glyphs: null, points: null }; // the server has forgotten them (it was restarted): send all
   }
 }
 
+// ---- one truth ----
+//
+// What the lights are doing is the server's to know (/api/state). When this page is opened, and
+// whenever another phone changes something, it follows: it shows what the lights are doing, and
+// sends nothing. When its user changes something it speaks up, and the other phones follow it.
+const LOOK_MS = 2000;
+const PLAIN = ['brightness', 'palette', 'speed', 'size', 'brush']; // can be changed whoever chose the pattern
+let following = false;
+let basis = null; // how this page stood when it last agreed with the server
+let rev = 0; // the server's count of changes, as this page last saw it
+let shown = null; // with no effect playing: how this page stood when it last sent its picture
+let looking = false;
+let lookedAt = 0;
+let picks = 0; // counts the patterns the user has picked, so picking the one already shown counts too
+let inkN = 0; // counts the changes the user makes to the drawing
+let inkMine = false; // whether there is anything of the user's own in the drawing
+let inkKept = null; // the user's drawing, set aside when another phone's took its place
+
+// Everything the user can change that the lights go by.
+const standing = () => ({
+  brightness: state.brightness, palette: fx.palette, speed: fx.speed, size: fx.size, brush: fx.palette === 'brush' ? state.color : '',
+  effect: state.effect, picks, text: fx.text, ink: inkN, music: audio.state.on,
+  morph: state.effect !== 'morph' ? '' : morph.drift ? `drift ${morph.drift.seed} ${JSON.stringify(morph.drift.tweak)}` : JSON.stringify([morphNow.genes, morphNow.mix]),
+  map: `${state.mapId} ${state.viewId} ${fx.space} ${state.views.find((v) => v.id === state.viewId)?.pose?.roll || 0}`,
+});
+
+// Say afresh what the lights should show.
+function speakUp() {
+  following = false;
+  asked = shown = null;
+  state.dirty = true;
+  $('#shared').hidden = true;
+}
+
+// Another phone has the lights: see what it is doing with them.
+function standDown() {
+  following = true;
+  take = false;
+  waiting = null;
+  basis = standing();
+  rev = lookedAt = 0;
+}
+
+const changedFrom = (was, is = standing()) => Object.keys(is).filter((k) => is[k] !== was[k]);
+
+// Whether there is nothing more to send: this page is following, and nothing here has been changed
+// since, or no more than the server has now been told.
+function silent() {
+  if (!following && asked === null) return false;
+  const is = standing();
+  const changed = changedFrom(basis, is);
+  if (!changed.length) return following;
+  if (!changed.every((k) => PLAIN.includes(k))) {
+    if (!following) return false;
+    speakUp();
+    take = true;
+    return false;
+  }
+  // Only the brightness, say. That is all the server is told: the pattern goes on as it is, and
+  // whatever another phone has set a moment ago stays set.
+  if (asking || performance.now() - askedAt < 100) state.dirty = true; // in a moment
+  else adjust(is, changed);
+  return true;
+}
+
+async function adjust(is, changed) {
+  asking = true;
+  askedAt = performance.now();
+  sentN++;
+  const wanted = following ? null : JSON.stringify(wantNow());
+  try {
+    const res = await fetch('/api/adjust', { method: 'POST', headers: { 'X-Client': me }, body: JSON.stringify(Object.fromEntries(changed.map((k) => [k, is[k]]))) });
+    basis = is;
+    if (wanted) asked = wanted;
+    // (Anything else that has changed meanwhile is seen at the next look.)
+    const { rev: at } = await res.json();
+    if (at === rev + 1) rev = at;
+    else lookedAt = 0;
+  } catch (err) {
+    $('#draw-status').textContent = err.message;
+  }
+  asking = false;
+}
+
+// Whether the user has changed something that the server has yet to be told.
+const untold = () => (following ? changedFrom(basis).length > 0
+  : state.effect === 'none' || audio.state.on ? state.dirty : JSON.stringify(wantNow()) !== asked || picks !== basis.picks);
+
+async function look() {
+  if (looking || asking || sending || mending || document.hidden || untold()) return;
+  looking = true;
+  const before = JSON.stringify([standing(), sentN]);
+  try {
+    const there = await getJSON('/api/state');
+    // (If the user has been quicker, their change goes first.)
+    if (!asking && !sending && !state.busy && !state.picking && JSON.stringify([standing(), sentN]) === before) heed(there);
+  } catch {
+    // (The server is away: the next look may find it.)
+  }
+  looking = false;
+}
+
+function heed(there) {
+  take = false;
+  if (there.count !== state.count) {
+    mending = true;
+    resync().finally(() => (mending = false));
+    return;
+  }
+  if (there.fresh) {
+    // It has been told nothing (it is new, or the lights have changed): this page may say.
+    if (following || there.rev !== rev) speakUp();
+    rev = there.rev;
+    return;
+  }
+  if (!following && there.key === `${me}:${session}`) {
+    // What this page asked for; but another phone may have dimmed it, say.
+    if (there.rev !== rev) {
+      takePlain(there);
+      asked = there.effect ? JSON.stringify(wantNow()) : null;
+      shown = JSON.stringify(standing());
+    }
+    rev = there.rev;
+    return;
+  }
+  if (!following || there.rev !== rev || there.drift !== null) follow(there);
+}
+
+// Show what the lights are doing. at once: with no blending in from what was showing.
+function follow(there, atOnce = false) {
+  const other = there.by !== me;
+  following = true;
+  asked = shown = waiting = null;
+  rev = there.busy ? 0 : there.rev;
+  $('#shared').hidden = !other;
+  $('#shared').textContent = there.busy === 'scan' ? 'Another phone is mapping the lights. They can be changed again when it has finished.'
+    : there.busy === 'music' ? 'Another phone is playing the lights to music. Pick something here to take over.'
+      : 'Chosen on another phone. What you change here changes the lights for both.';
+  if (other && audio.state.on) setMusic(false);
+  if (other && fx.shuffle) setShuffle(false);
+  if (!there.busy) {
+    takePlain(there);
+    if (there.effect) {
+      fx.text = there.settings.text || fx.text;
+      $('#words').value = fx.text;
+      // (A drift this phone began itself, it is still taking.)
+      if (there.effect === 'morph' && there.settings.genes && (there.drift === null || morph.drift?.seed !== there.drift)) {
+        morph.show(there.settings, there.drift !== null);
+      }
+    }
+    if (state.effect !== (there.effect || 'none') || atOnce) setEffect(there.effect || 'none', { cut: atOnce });
+    takeInk(there.ink || there.picture, there.ink ? 4 : 3);
+    if (state.tab === 'morph' && state.effect !== 'morph') setTab('draw');
+  }
+  basis = standing();
+}
+
+function takePlain(there) {
+  state.brightness = there.brightness;
+  if (there.settings) {
+    const { palette, speed, size, brush } = there.settings;
+    Object.assign(fx, { palette, speed, size });
+    if (palette === 'brush') pickColor(brush);
+  }
+  saveFx();
+  showControls();
+  showPalette();
+  state.dirty = true;
+}
+
+// The drawing on the lights, put on the canvas as a dot at each light. (The strokes themselves
+// are only on the phone that drew them.) per: 4 bytes a light, colour and how solid; or 3.
+function takeInk(text, per) {
+  if (per === 4 && text === inkText) return; // the one that is here already
+  if (inkMine) {
+    inkKept = document.createElement('canvas');
+    inkKept.width = ink.width;
+    inkKept.height = ink.height;
+    inkKept.getContext('2d').drawImage(ink, 0, 0);
+    $('#ink-back').hidden = false;
+  }
+  inkMine = false;
+  ictx.globalCompositeOperation = 'source-over';
+  ictx.clearRect(0, 0, ink.width, ink.height);
+  state.dirty = true;
+  if (!text) return;
+  const bytes = Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+  state.points?.forEach((p, i) => {
+    const at = i * per;
+    const solid = per === 4 ? bytes[at + 3] / 255 : bytes[at] + bytes[at + 1] + bytes[at + 2] > 0 ? 1 : 0;
+    if (!solid) return;
+    ictx.fillStyle = `rgba(${[0, 1, 2].map((k) => Math.min(255, Math.round(bytes[at + k] / solid)))},${solid})`;
+    ictx.beginPath();
+    ictx.arc(p.x * ink.width, p.y * ink.height, 4, 0, Math.PI * 2);
+    ictx.fill();
+  });
+}
+const drew = () => {
+  inkN++;
+  inkMine = true;
+  state.dirty = true;
+};
+document.addEventListener('visibilitychange', () => (lookedAt = 0)); // (woken: look at once)
+
 let lastSent = 0;
 function loop(t) {
   requestAnimationFrame(loop);
-  if ((state.tab !== 'draw' && state.tab !== 'morph') || state.busy || state.picking || !state.points || stoodDown) return;
+  if ((state.tab !== 'draw' && state.tab !== 'morph') || state.busy || state.picking || !state.points) return;
+  if (t - lookedAt > LOOK_MS || !lookedAt) {
+    lookedAt = t;
+    look();
+  }
   if (state.tab === 'morph') morph.tick(t);
   if (t - lastSent < 33 || (state.effect === 'none' && !state.dirty)) return;
   if (state.points.length !== state.count) return;
@@ -1100,6 +1303,7 @@ function loop(t) {
   shuffleOn(t);
   const heard = audio.read(t);
   if (heard.on) drawMusic(heard);
+  const hush = silent();
   const settings = settingsNow();
   const direct = state.effect === 'none' ? null : engine.render(t, settings, heard);
   pctx.clearRect(0, 0, paint.width, paint.height);
@@ -1117,13 +1321,19 @@ function loop(t) {
       pctx.fill();
     });
   }
+  if (hush) return;
   if (direct && !heard.on) {
     serve(inkOnly.out, inkOnly.cover);
     return;
   }
   asked = null; // these frames take the lights back from the server
-  if (state.brightness < 1) for (let i = 0; i < out.length; i++) out[i] *= state.brightness;
-  push(out);
+  if (!heard.on) {
+    // A still picture: sent when there is something new in it, not whenever it is drawn again.
+    const is = JSON.stringify(standing());
+    if (is === shown) return;
+    shown = is;
+  }
+  push(out, heard.on ? 'music' : 'picture');
 }
 
 function strokeTo(e, from) {
@@ -1140,7 +1350,7 @@ function strokeTo(e, from) {
   ictx.moveTo((from || to).x, (from || to).y);
   ictx.lineTo(to.x, to.y + 0.01);
   ictx.stroke();
-  state.dirty = true;
+  drew();
   return to;
 }
 
@@ -1197,15 +1407,24 @@ $('#size').oninput = (e) => (state.size = Number(e.target.value));
 $('#eraser').onclick = () => $('#eraser').classList.toggle('on', (state.erase = !state.erase));
 $('#clear').onclick = () => {
   ictx.clearRect(0, 0, ink.width, ink.height);
-  state.dirty = true;
+  drew();
+  inkMine = false;
+};
+$('#ink-back').onclick = () => {
+  ictx.globalCompositeOperation = 'source-over';
+  ictx.clearRect(0, 0, ink.width, ink.height);
+  ictx.drawImage(inkKept, 0, 0, ink.width, ink.height);
+  $('#ink-back').hidden = true;
+  drew();
 };
 $('#fill').onclick = () => {
   ictx.globalCompositeOperation = 'source-over';
   ictx.fillStyle = state.color;
   ictx.fillRect(0, 0, ink.width, ink.height);
-  state.dirty = true;
+  drew();
 };
 $('[data-effect=none]').onclick = () => {
+  picks++;
   setShuffle(false);
   setEffect('none');
 };
@@ -1221,15 +1440,15 @@ $('#palette').append(
   new Option('The brush colour', 'brush'),
   ...PALETTES.map((p) => new Option(p.name, p.id)),
 );
-$('#palette').value = fx.palette;
 $('#palette').onchange = (e) => {
   fx.palette = e.target.value;
   saveFx();
   showPalette();
 };
 // The sliders sit in the middle at "normal" and multiply or divide from there.
+const sliders = [];
 const slider = (id, key, range) => {
-  $(id).value = 50 + (50 * Math.log(fx[key])) / Math.log(range);
+  sliders.push(() => ($(id).value = 50 + (50 * Math.log(fx[key])) / Math.log(range)));
   $(id).oninput = (e) => {
     fx[key] = range ** ((Number(e.target.value) - 50) / 50);
     saveFx();
@@ -1237,6 +1456,13 @@ const slider = (id, key, range) => {
 };
 slider('#speed', 'speed', 4);
 slider('#scale', 'size', 2.5);
+// The controls, put where things stand.
+const showControls = () => {
+  $('#palette').value = fx.palette;
+  $('#brightness').value = Math.round(state.brightness * 100);
+  for (const put of sliders) put();
+};
+showControls();
 $('#words').value = fx.text;
 $('#words').oninput = (e) => {
   fx.text = e.target.value;
@@ -1292,7 +1518,7 @@ $('#view-angle').onclick = async () => {
     });
   } finally {
     state.picking = false;
-    state.dirty = true;
+    speakUp();
   }
   if (!angle) return;
   const flat = flatten(space.points, space.sure, angle);
@@ -1340,7 +1566,7 @@ $('#image').onchange = async (e) => {
   const k = Math.max(ink.width / img.width, ink.height / img.height);
   ictx.globalCompositeOperation = 'source-over';
   ictx.drawImage(img, (ink.width - img.width * k) / 2, (ink.height - img.height * k) / 2, img.width * k, img.height * k);
-  state.dirty = true;
+  drew();
   e.target.value = '';
 };
 
@@ -1359,12 +1585,29 @@ setAspect(LAB ? 16 / 10 : 3 / 4);
 pickColor(state.color);
 setTab('calibrate');
 
-const config = await getJSON('/api/config');
-state.count = config.count;
-state.strings = config.strings;
+const [there, health] = await Promise.all([getJSON('/api/state'), getJSON('/api/health').catch(() => null)]);
+state.count = there.count;
+state.strings = there.strings;
+state.brightness = there.brightness;
+showControls();
+if (health) {
+  $('#about').textContent = (health.build === 'source' ? 'Run from its source. ' : `Version ${health.build.slice(0, 7)}. `) +
+    { on: 'The lights are answering.', off: 'The lights are not answering: they may be switched off.', simulated: 'The lights are simulated.' }[health.lights] +
+    (health.saves ? '' : ` NOTHING CAN BE SAVED: ${health.whyNot}.`);
+  if (health.notice && localStorage.getItem('notice') !== String(health.noticeAt)) {
+    const on = new Date(health.noticeAt).toLocaleDateString(undefined, { day: 'numeric', month: 'long' });
+    $('#notice p').textContent = `${on}: ${health.notice}`;
+    $('#notice').hidden = false;
+    $('#notice button').onclick = () => {
+      localStorage.setItem('notice', String(health.noticeAt));
+      $('#notice').hidden = true;
+    };
+  }
+}
 showGroup(GROUPS.some((g) => g.id === fx.group) ? fx.group : 'flow');
 setShuffle(fx.shuffle);
-// Pick up the effect that was playing last time (not a music one: the microphone needs a tap first).
+// If the server has been told nothing yet, the effect that was last playing here is picked up (not
+// a music one: the microphone needs a tap first).
 const lastEffect = EFFECTS.find((e) => e.id === fx.effect && !e.music)?.id;
 setEffect('none');
 if (LAB) Object.assign(window, { labState: state, labFx: fx, labAudio: audio, labEffects: EFFECTS, labSetEffect: setEffect, labMorph: morph, labSetTab: setTab }); // for poking at from the console
@@ -1374,8 +1617,10 @@ if (state.views.length) {
   useView(viewsInUse().some((v) => v.id === last) ? last : (viewsInUse()[0] || state.views[0]).id);
   const scan = wholeMaps().find((m) => m.id === state.mapId);
   say((scan ? `Using "${scan.name}", ${scan.views.some((v) => v.solved?.flat) ? 'the lights as scanned from one spot' : 'the map from a scan'}.` : 'Using a saved viewpoint.') + ' If the lights have moved, start the camera and tap New scan: it is saved as a map of its own, beside this one.');
-  if (lastEffect && state.effect === 'none') setEffect(lastEffect, { cut: true });
-  setTab(lastEffect === 'morph' ? 'morph' : 'draw');
+  rev = there.rev;
+  if (!there.fresh) follow(there, true);
+  else if (lastEffect && state.effect === 'none') setEffect(lastEffect, { cut: true });
+  setTab(state.effect === 'morph' ? 'morph' : 'draw');
 }
 // A scan that was under way when the page was last closed or restarted (a phone may restart a
 // page that asks too much of it) left no map, and the page comes back looking much as it does
