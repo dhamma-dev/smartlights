@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Smart Lights</title>
+<meta name="theme-color" content="#0b0b0c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Lights">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/new/app.webmanifest">
+<link rel="apple-touch-icon" href="/new/icon-180.png">
+<link rel="icon" type="image/png" href="/new/icon-180.png">
+<link rel="stylesheet" href="/new/style.css">
+</head>
+<body>
+<div id="app" data-place="now">
+  <section id="now" class="screen" aria-label="Now">
+    <div class="corner"><button id="gear" class="round" aria-label="Lights: scans, timers and set-up"></button><span id="notice"></span><button id="evening" class="pill small"></button></div>
+    <canvas id="tree" aria-label="Your lights, as they are now. Drag to turn them. Touch them to send out a ring of light."></canvas>
+    <div class="foot">
+      <div class="title"><h1 id="name" aria-live="polite">&nbsp;</h1><button id="back" class="round" aria-label="Back to the pattern before"></button><button id="heart" class="round" aria-label="Favourite" aria-pressed="false"></button><button id="open-adjust" class="pill">Adjust</button></div>
+      <p id="line" class="quiet"></p>
+      <div class="power"><button id="on" aria-pressed="false">On</button><label class="bright"><span>Brightness</span><input id="bright" type="range" min="0" max="100" value="80"></label></div>
+      <div class="strip" id="favs"></div>
+    </div>
+  </section>
+  <main id="places">
+    <section id="patterns" class="screen" aria-label="Patterns" hidden></section>
+    <section id="create" class="screen" aria-label="Create" hidden></section>
+    <section id="lights" class="screen" aria-label="Lights" hidden></section>
+  </main>
+  <div id="mini"><button id="mini-open"><canvas id="mini-tree" aria-hidden="true"></canvas><span class="name"><b id="mini-name"></b><small id="mini-line"></small></span></button><button id="mini-adjust" class="pill">Adjust</button><button id="mini-on" class="pill" aria-pressed="false">On</button></div>
+  <nav aria-label="Places"><button data-go="now">Now</button><button data-go="patterns">Patterns</button><button data-go="create">Create</button></nav>
+  <div id="toast" role="status" hidden></div>
+</div>
+<noscript>This page needs JavaScript.</noscript>
+<script type="module" src="/new/app.js"></script>
+</body>
+</html>

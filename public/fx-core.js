@@ -139,6 +139,16 @@ export function buildPalette(stops, loop) {
   return { loop: table(round, true), ramp: table(colors, false), colors, steps: round.length };
 }
 
+// A palette by its id. One of the user's own is written out in the id itself, "#ff0000-#00ff00-#0000ff",
+// so it goes wherever the name of a palette goes and nobody has to be told of it beforehand.
+export function paletteNamed(id) {
+  if (String(id)[0] === '#') {
+    const stops = String(id).split('-').filter((c) => /^#[0-9a-f]{6}$/i.test(c)).slice(0, 8);
+    if (stops.length) return { id, name: 'My own', loop: true, stops };
+  }
+  return PALETTES.find((q) => q.id === id) || PALETTES[0];
+}
+
 // Several palettes stirred together, for a pattern on its way from one to another.
 // parts: [[palette, share], ...], the shares adding up to 1.
 export function mixPalettes(parts) {
@@ -448,23 +458,27 @@ export function createEngine(effects) {
   const named = (id, brush) => {
     const key = id === 'brush' ? `brush${brush}` : id;
     if (!palettes.has(key)) {
-      const p = PALETTES.find((q) => q.id === id) || PALETTES[0];
+      const p = paletteNamed(id);
+      if (palettes.size > 200) palettes.clear(); // (own colours being tried out come in any number)
       palettes.set(key, id === 'brush' ? buildPalette(brushStops(brush), false) : buildPalette(p.stops, p.loop));
     }
     return palettes.get(key);
   };
   const mixes = new Map();
+  const mixed = (mix) => {
+    const key = mix.map(([id, share]) => `${id}${Math.round(share * 64)}`).join();
+    if (!mixes.has(key)) {
+      if (mixes.size > 60) mixes.clear();
+      mixes.set(key, mixPalettes(mix.map(([id, share]) => [named(id), share])));
+    }
+    return mixes.get(key);
+  };
   const paletteFor = (def, settings) => {
+    // Colours on their way from one palette to another, for whichever effect (player.js).
+    if (settings.colours?.length) return mixed(settings.colours);
     const own = settings.palette === 'own' || !settings.palette;
     // The morphing pattern (fx-morph.js) brings its own colours as a mix of palettes.
-    if (own && def.morph && settings.mix?.length) {
-      const key = settings.mix.map(([id, share]) => `${id}${Math.round(share * 64)}`).join();
-      if (!mixes.has(key)) {
-        if (mixes.size > 60) mixes.clear();
-        mixes.set(key, mixPalettes(settings.mix.map(([id, share]) => [named(id), share])));
-      }
-      return mixes.get(key);
-    }
+    if (own && def.morph && settings.mix?.length) return mixed(settings.mix);
     return named(own ? def.palette || 'rainbow' : settings.palette, settings.brush);
   };
 

@@ -5,85 +5,16 @@
 //
 //   node tools/check-server.mjs
 
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import dgram from 'node:dgram';
 import fs from 'node:fs';
-import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createPlayer } from '../player.js';
 import { PRESETS } from '../public/fx-morph.js';
+import { LIGHTS, ROOT, b64, check, controller, finish, freePort, server, servers, until, wait } from './server-stand.mjs';
 
-const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const N = 100;
-let bad = 0;
-const check = (ok, what) => {
-  if (!ok) bad++;
-  console.log(`${ok ? 'ok  ' : 'BAD '} ${what}`);
-};
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const until = async (test, ms = 5000) => {
-  for (const end = Date.now() + ms; Date.now() < end; await wait(25)) if (await test()) return true;
-  return false;
-};
-const freePort = () => new Promise((done) => {
-  const s = net.createServer().listen(0, () => {
-    const { port } = s.address();
-    s.close(() => done(port));
-  });
-});
-const b64 = (a) => Buffer.from(a.buffer ?? a).toString('base64');
-
-// A stand-in for the controller: answers on its web port, and keeps the frames it is sent.
-async function controller() {
-  const web = http.createServer((req, res) => res.end(JSON.stringify({ hw: { led: { ins: [{ start: 0, len: N }] } } }))).listen(0);
-  const udp = dgram.createSocket('udp4');
-  const frames = [];
-  udp.on('message', (m) => frames.push(m.subarray(10)));
-  await new Promise((done) => udp.bind(0, '127.0.0.1', done));
-  await until(() => web.listening);
-  return { frames, env: { WLED: '127.0.0.1', WLED_PORT: udp.address().port, WLED_HTTP_PORT: web.address().port }, close: () => (web.close(), udp.close()) };
-}
-
-const servers = [];
-async function server({ data = fs.mkdtempSync(path.join(os.tmpdir(), 'check-server-')), env = {} } = {}) {
-  const [port, tls] = [await freePort(), await freePort()];
-  const base = `http://localhost:${port}`;
-  const s = { data, base, port, log: '', code: undefined, env };
-  s.start = async () => {
-    s.code = undefined;
-    const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(WLED|LEDS|STRINGS|CAL_FILE|PLAY_FILE|KEEP_|CERT_)/.test(k)));
-    s.child = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: { ...clean, DATA_DIR: data, PORT: port, TLS_PORT: tls, ...env } });
-    for (const out of [s.child.stdout, s.child.stderr]) out.on('data', (d) => (s.log += d));
-    s.child.on('exit', (code, signal) => (s.code = code ?? signal));
-    if (!(await until(() => fetch(`${base}/api/config`).then(() => true, () => s.code !== undefined), 15000)) || s.code !== undefined) throw new Error(`the server did not start:\n${s.log}`);
-  };
-  s.stop = async (signal = 'SIGTERM') => {
-    s.child.kill(signal);
-    await until(() => s.code !== undefined);
-  };
-  s.get = async (url) => (await fetch(base + url)).json().catch(() => ({}));
-  s.send = async (url, body, headers = {}, method = 'POST') => {
-    const res = await fetch(base + url, { method, headers, body: body instanceof Uint8Array || typeof body === 'string' || body === undefined ? body : JSON.stringify(body) });
-    return { status: res.status, said: await res.json().catch(() => null) };
-  };
-  // What the lights show now.
-  s.frame = async () => {
-    const stop = new AbortController();
-    const reader = (await fetch(`${base}/api/events`, { signal: stop.signal })).body.getReader();
-    let text = '';
-    let m;
-    while (!(m = /event: frame\ndata: "([^"]*)"/.exec(text))) text += Buffer.from((await reader.read()).value).toString();
-    stop.abort();
-    return Buffer.from(m[1], 'base64');
-  };
-  servers.push(s);
-  await s.start();
-  return s;
-}
+const N = LIGHTS;
 
 const pos = Float32Array.from({ length: N * 3 }, (_, i) => Math.sin(i * 1.3));
 const lights = { pos: b64(pos), ok: b64(new Uint8Array(N).fill(1)), strings: [N], flat: false, sure: null };
@@ -365,14 +296,4 @@ async function recordings() {
   check((await all.get('/api/recordings')).length === 13, 'or all of them, when asked');
 }
 
-const parts = { scans, restarts, older, phones, strangers, certificates, nonsense, recordings };
-const only = process.argv.slice(2);
-for (const result of await Promise.allSettled(Object.entries(parts).filter(([name]) => !only.length || only.includes(name)).map(([, run]) => run()))) {
-  if (result.status === 'rejected') check(false, result.reason.stack);
-}
-for (const s of servers) {
-  if (s.code === undefined) await s.stop('SIGKILL');
-  fs.rmSync(s.data, { recursive: true, force: true });
-}
-console.log(bad ? `${bad} BAD` : 'all ok');
-process.exit(bad ? 1 : 0);
+await finish({ scans, restarts, older, phones, strangers, certificates, nonsense, recordings });

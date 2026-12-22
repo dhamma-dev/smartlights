@@ -19,7 +19,7 @@ ENV NODE_ENV=production DATA_DIR=/data
 # keep the old container's settings, and would then go on naming the old build.
 ARG BUILD=unknown
 COPY --from=packages /app/node_modules ./node_modules
-COPY package.json server.js player.js wled.js store.js ./
+COPY package.json server.js player.js wled.js store.js home.js mapper.js sun.js places.js ./
 COPY public ./public
 RUN printf '%s' "$BUILD" > build.txt
 # Starts as root only long enough to make sure /data can be written to, then runs the server as
