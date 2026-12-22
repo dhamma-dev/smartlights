@@ -2,6 +2,14 @@
 
 Drives strings of addressable lights (through a [WLED](https://kno.wled.ge) controller) from a phone. The phone's camera learns where every light is, so effects are drawn in the shape the lights really make. The server here plays the effects itself, so the lights carry on with the phone asleep.
 
+## The two apps
+
+The server's own address opens the first app, where everything was worked out. `/new` opens the new one, made for every day: the lights as they are at this moment, on, off, brightness and favourites on the first screen; a wall of moving patterns; painting, words and music; and, behind the gear, the scan, timers and set-up. Both can be open at once, on any number of phones: the server knows what the lights are doing, and they all show it.
+
+The camera and the microphone need the `https` address. On a phone, "Add to Home Screen" gives the new app an icon of its own.
+
+Under Lights there are simple addresses (`/do/<key>/on`, `off`, `next`, `play/fire` and so on) for a phone's shortcuts or a button on the wall, and a copy of everything to save and put back.
+
 ## Run it on a NAS
 
 The image is built by GitHub from this repository, for Intel/AMD and ARM machines:
@@ -49,7 +57,7 @@ If the controller stops answering (three knocks on its web port, ten seconds apa
 
 ### What is kept
 
-Everything the server saves is in `/data` (the `smartlights-data` volume): the scans (`calibration.json`), the https certificate, what was last playing, and recordings of the last ten scans.
+Everything the server saves is in `/data` (the `smartlights-data` volume): the scans (`calibration.json`), favourites, colours, drawings and timers (`home.json`), the https certificate, what was last playing, and recordings of the last ten scans.
 
 Copies of the scans are kept beside them, in `scan-copies`: the latest, how they were before the last change, and how they were at the start of each of the last seven days on which they changed. If the scans cannot be read, the best copy takes their place and the app says so. To go back to a copy yourself, put it in place of `calibration.json`.
 
@@ -75,7 +83,7 @@ npm install
 WLED=192.168.1.83 node server.js
 ```
 
-Without `WLED` it runs with simulated lights: `http://localhost:8080/sim` shows them, `http://localhost:8080/lab` is the phone app pointed at them.
+Without `WLED` it runs with simulated lights: `http://localhost:8080/sim` shows them, `http://localhost:8080/lab` is the phone app pointed at them, and `http://localhost:8080/new?cam=sim` is the new app with the simulator for a camera. `?replay=<name>` there goes through a recorded walk again.
 
 ## Try the scan on simulated scenes
 

@@ -25,9 +25,9 @@ const run = (name) => new Promise((done) => {
   });
 });
 
-// The server's check goes by the clock, so it has the machine to itself; the rest are only sums.
-const FIRST = 'check-server.mjs';
-const passed = [await run(FIRST), ...await Promise.all(names.filter((name) => name !== FIRST).map(run))];
+// The checks of the server go by the clock, so they have the machine to themselves; the rest are only sums.
+const FIRST = ['check-server.mjs', 'check-home.mjs'];
+const passed = [...await Promise.all(FIRST.map(run)), ...await Promise.all(names.filter((name) => !FIRST.includes(name)).map(run))];
 const bad = passed.filter((ok) => !ok).length;
 console.log(bad ? `${bad} of ${passed.length} checks failed` : `all ${passed.length} checks passed`);
 process.exit(bad ? 1 : 0);

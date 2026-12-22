@@ -1,0 +1,13 @@
+{
+  "name": "Smart Lights",
+  "short_name": "Lights",
+  "start_url": "/new",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b0b0c",
+  "theme_color": "#0b0b0c",
+  "icons": [
+    { "src": "/new/icon-180.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "/new/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

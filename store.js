@@ -130,3 +130,45 @@ export function createScans(file) {
     },
   };
 }
+
+// A smaller file of settings that is read once and kept in mind: what the user has made (favourites,
+// drawings, timers...). The way it was before the last change is kept beside it, and is used if the
+// file itself cannot be read.
+//   fresh(): what it holds before anything has been saved.  fits(saved): whether that is such a file.
+export function createBook(file, { fresh, fits }) {
+  const before = `${file}.before`;
+  let held = null;
+  const read = (from) => {
+    try {
+      const saved = JSON.parse(fs.readFileSync(from, 'utf8'));
+      return fits(saved) ? saved : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    load() {
+      if (held) return held;
+      held = read(file);
+      if (!held) {
+        const there = fs.existsSync(file);
+        held = read(before);
+        if (there) {
+          console.log(`${path.basename(file)} could not be read, and is put aside. ${held ? 'The copy from before its last change is used instead.' : 'There is no copy that can be.'}`);
+          fs.renameSync(file, `${file}.unreadable-${Date.now()}`);
+        }
+      }
+      held = { ...fresh(), ...held };
+      return held;
+    },
+    save() {
+      const text = JSON.stringify(held);
+      try {
+        const was = fs.readFileSync(file, 'utf8');
+        if (was === text) return;
+        replaceFile(before, was);
+      } catch {}
+      replaceFile(file, text);
+    },
+  };
+}

@@ -17,6 +17,14 @@ import { fileURLToPath } from 'node:url';
 import { createWledOutput, readLayout, totalLights, answers } from './wled.js';
 import { createPlayer } from './player.js';
 import { createScans, replaceFile } from './store.js';
+import { createHome } from './home.js';
+import { workOut } from './mapper.js';
+import { chosen, mapsOf, place, spotsOf } from './public/layout.js';
+import { compare } from './public/compare.js';
+import { EFFECTS } from './public/fx-library.js';
+import { BLANK } from './public/fx-ink.js';
+import { letters } from './public/fx-text.js';
+import { PATTERNS, lookOf, nameFor } from './public/new/catalogue.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
@@ -36,8 +44,9 @@ const MIME = {
   '.json': 'application/json',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
+  '.webmanifest': 'application/manifest+json',
 };
-const PAGES = { '/': 'index.html', '/sim': 'sim.html' };
+const PAGES = { '/': 'index.html', '/sim': 'sim.html', '/new': 'new/index.html', '/new/': 'new/index.html' };
 
 // ---- light state ----
 
@@ -144,10 +153,36 @@ function show() {
   wait();
 }
 
+let whole = null; // the frame as it was made, before any fading
 function setFrame(buf) {
-  frame = buf;
+  whole = buf;
+  frame = fade.level === 1 ? buf : Buffer.from(buf.map((v) => v * fade.level));
   broadcast('frame', frame.toString('base64'));
   wled?.send(frame);
+}
+
+// ---- on, off, and fading between them ----
+
+// `at` goes evenly from 0 to 1, and `level`, what the frames are multiplied by, along a curve: the
+// eye takes half the light for much more than half as bright, and an even fade would seem to stop short.
+const fade = { at: 1, level: 1, timer: null };
+function fadeTo(to, seconds, then) {
+  clearInterval(fade.timer);
+  fade.timer = null;
+  const [from, start] = [fade.at, performance.now()];
+  const step = () => {
+    const k = seconds > 0 ? Math.min(1, (performance.now() - start) / 1000 / (seconds * Math.abs(to - from) || 1e-9)) : 1;
+    fade.at = from + (to - from) * k;
+    fade.level = fade.at >= 1 ? 1 : fade.at ** 2.2;
+    // (With a pattern playing, its next frame shows the new level; a still picture is sent again.)
+    if (whole && !player.running) setFrame(whole);
+    if (k < 1) return;
+    clearInterval(fade.timer);
+    fade.timer = null;
+    then?.();
+  };
+  if (from !== to && seconds > 0) fade.timer = setInterval(step, 1000 / 30);
+  step();
 }
 
 // ---- what the lights are doing ----
@@ -162,6 +197,7 @@ const player = createPlayer((buf) => setFrame(buf), {
   trouble() {
     lastPlay.body = null;
     driver = null;
+    look = null;
     showPicture(warmWhite(count));
     changed('server', null);
   },
@@ -172,8 +208,18 @@ const now = {
   by: null, // the phone that chose what is showing
   key: null, // and which opening of its page that was
   brightness: 1,
-  picture: null, // with no effect playing: the drawing from a phone (black for "Off"), at full brightness
+  picture: null, // with no effect playing: the drawing from a phone (black for the older app's "Off"), at full brightness
+  on: true, // false when switched off: what was playing is kept, and comes back with "On"
 };
+// What is playing as the user would name it (a "look": see home.js), the ones before it, and those
+// come back from. At most TRAIL of each.
+const TRAIL = 20;
+let look = null;
+let trail = [];
+let ahead = [];
+let round = null; // playing through a list by itself: { of, every (minutes), nextAt, bag, last }
+let sleep = null; // to go off by itself: { at, dimming }
+let ears = null; // a phone is listening to music: { by, at, back: the look to go back to, or null }
 // What a phone is sending frames for, if one is: { kind: 'scan', 'music' or 'picture', at, by }.
 let live = null;
 const QUIET_MS = 3000; // a phone sending nothing for this long has finished, or gone
@@ -198,6 +244,7 @@ function changed(by, key) {
     now.key = key;
   }
   rememberSoon();
+  tellSoon();
 }
 
 // It is written down, so that if this program is stopped and started again (a restart, a new
@@ -219,6 +266,7 @@ let beforeScan = null; // a scan's flashes are nothing to come back to: what was
 const toRemember = () => (!lastPlay.body && !now.picture && beforeScan) || JSON.stringify({
   body: lastPlay.body, picture: lastPlay.body ? null : now.picture?.toString('base64') ?? null,
   brightness: now.brightness, driver: now.by, key: now.key, count, strings, at: Date.now(),
+  on: now.on, look: ears?.back || look, trail, round: round && { of: round.of, every: round.every }, sleepAt: sleep?.at ?? null,
 });
 // Written once things have been still for half a second: a slider being dragged, or music, would
 // otherwise keep a disk busy. (And without holding up the lights, whose frames go on meanwhile.)
@@ -243,18 +291,32 @@ function readRemembered() {
 // Carry on with what was playing. False if there is nothing to carry on with.
 function resume(saved) {
   now.brightness = share(saved.brightness ?? saved.body?.brightness, 1);
+  if (saved.on === false) {
+    now.on = false;
+    fade.at = fade.level = 0;
+  }
+  look = home.tidy(saved.look);
+  trail = (Array.isArray(saved.trail) ? saved.trail : []).map(home.tidy).filter(Boolean).slice(-TRAIL);
+  if (saved.round && now.on) round = { of: String(saved.round.of), every: Number(saved.round.every) || 5, nextAt: Date.now() + 6e4 * (Number(saved.round.every) || 5), bag: [], last: null };
+  if (saved.sleepAt && now.on) sleep = { at: Math.max(Date.now() + 5000, Number(saved.sleepAt)), dimming: false };
   try {
     if (saved.body) {
       // (A pattern that was drifting has drifted on for as long as this program was away.)
       if (Number.isFinite(saved.body.now)) saved.body.now += Date.now() - saved.at;
       if (player.set(saved.body, count).need?.length) return false;
       lastPlay.body = saved.body;
-      console.log(`Carrying on with what was playing: ${saved.body.effect}`);
+      look ??= lookFrom(saved.body);
+      if (!now.on) {
+        frame = whole = Buffer.alloc(count * 3);
+        settle();
+      }
+      console.log(now.on ? `Carrying on with what was playing: ${saved.body.effect}` : 'The lights were off, and stay off');
     } else {
       const picture = Buffer.from(saved.picture || '', 'base64');
       if (picture.length !== count * 3) return false;
       now.picture = picture;
-      frame = dimmed(picture);
+      whole = dimmed(picture);
+      frame = now.on ? whole : Buffer.alloc(count * 3);
       console.log(picture.some((v) => v) ? 'Carrying on with the drawing that was showing' : 'The lights were off, and stay off');
     }
   } catch (err) {
@@ -269,7 +331,10 @@ function resume(saved) {
 
 // All a phone needs to show what the lights are doing.
 function stateNow() {
-  const playing = player.now;
+  // (To the older app, off is a black picture. And of a drawing by itself, it is told the picture.)
+  const off = !now.on;
+  const playing = off || lastPlay.body?.effect === BLANK.id ? null : player.now;
+  const picture = off ? Buffer.alloc(count * 3) : player.playing && !playing ? inkAsPicture(lastPlay.body?.ink) : now.picture;
   return {
     rev: now.rev, by: now.by, key: now.key, count, strings,
     brightness: now.brightness,
@@ -277,10 +342,249 @@ function stateNow() {
     settings: playing?.settings ?? null,
     drift: playing?.drifting ? lastPlay.body?.settings?.drift?.seed ?? null : null,
     ink: playing ? lastPlay.body?.ink ?? null : null,
-    picture: playing ? null : now.picture?.toString('base64') ?? null,
+    picture: playing ? null : picture?.toString('base64') ?? null,
     busy: busyWith(),
-    fresh: !playing && !now.picture && !now.by, // nothing has been asked for yet
+    fresh: !playing && !picture && !now.by, // nothing has been asked for yet
   };
+}
+function inkAsPicture(ink) {
+  const drawn = Buffer.from(ink || '', 'base64');
+  const out = Buffer.alloc(count * 3);
+  if (drawn.length === count * 4) for (let i = 0; i < count; i++) drawn.copy(out, i * 3, i * 4, i * 4 + 3);
+  return out;
+}
+
+// ---- where the lights are ----
+//
+// Worked out here from the scan in use (public/layout.js), so that patterns can be played with no
+// phone about, and every page draws the same lights.
+
+let layout = null; // { key, map, pos, ok, strings, flat, sure, guess }
+const spaces = new Map(); // scan id -> its map in 3D, for scans of the old kind (null while it is being worked out)
+function layoutNow() {
+  if (layout && layout.count === count && layout.strings.join() === strings.join()) return layout;
+  const saved = scans.load();
+  const maps = mapsOf(saved.views, count);
+  const map = chosen(maps, saved.use?.[count]);
+  let space = map?.solved;
+  if (map && !space && !map.flat) {
+    const known = `${map.id}:${map.views.length}:${strings}`;
+    space = spaces.get(known);
+    if (!spaces.has(known)) {
+      spaces.set(known, null);
+      workOut(spotsOf(map), strings).then((made) => {
+        spaces.set(known, made);
+        if (made) relayout();
+      });
+    }
+  }
+  const made = place(map, { count, strings, space, yaw: home.home.front[map?.id] || 0 });
+  const key = `home:${crypto.createHash('sha1').update(Buffer.from(made.pos.buffer)).update(made.ok).update(strings.join()).update(String(made.flat)).digest('hex').slice(0, 16)}`;
+  layout = { ...made, key, map, count, strings: [...strings] };
+  return layout;
+}
+// The scans, or the one in use, or how it stands, have changed: whatever is playing moves over to
+// the new places. (What an older page plays, it places itself.)
+function relayout() {
+  const was = layout?.key;
+  layout = null;
+  const fresh = layoutNow();
+  if (fresh.key !== was) {
+    if (player.playing && lastPlay.body?.lightsKey?.startsWith('home:')) play(look, { again: true });
+    tellSoon();
+  }
+}
+const asText = (a) => a && Buffer.from(a.buffer ?? a, a.byteOffset ?? 0, a.byteLength ?? a.length).toString('base64');
+const layoutForPhones = () => {
+  const l = layoutNow();
+  return { key: l.key, count, strings, flat: l.flat, guess: l.guess, pos: asText(l.pos), ok: asText(l.ok), sure: l.sure ? asText(Uint8Array.from(l.sure, Number)) : null, map: l.map && { id: l.map.id, name: l.map.name, at: l.map.at }, yaw: home.home.front[l.map?.id] || 0, lean: l.map?.views[0].pose?.roll || 0 };
+};
+
+// ---- playing a look ----
+
+const LETTERS_FILE = path.join(DATA, 'letters.json');
+const drawnLetters = (() => { // every letter a phone has drawn for the word patterns, to write with when none is about
+  try {
+    return JSON.parse(fs.readFileSync(LETTERS_FILE, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+})();
+function learnLetters(given) {
+  const fresh = Object.entries(given && typeof given === 'object' ? given : {}).filter(([ch, g]) => ch.length < 20 && typeof g?.data === 'string' && g.data.length < 60000 && drawnLetters[ch]?.data !== g.data);
+  if (!fresh.length) return;
+  if (Object.keys(drawnLetters).length + fresh.length > 600) for (const ch of Object.keys(drawnLetters)) delete drawnLetters[ch];
+  for (const [ch, g] of fresh) drawnLetters[ch] = g;
+  try {
+    replaceFile(LETTERS_FILE, JSON.stringify(drawnLetters));
+  } catch {}
+}
+
+// Plays a look. again: it is the one already playing, placed afresh. steer: how the trail goes on
+// ('new' adds what was playing to it). glide: seconds for one pattern to turn into the next.
+function play(want, { by = 'server', key = null, again = false, steer = 'new', glide = 2.4 } = {}) {
+  const l = layoutNow();
+  const { fav, drawing, ink, life, name, pattern, effect, ...settings } = want;
+  const drawn = ink ?? (drawing && home.home.drawings.find((d) => d.id === drawing)?.ink) ?? null;
+  const body = {
+    key: key || 'home', effect, settings: { brush: '#ffffff', ...settings, life }, ink: drawn, brightness: now.brightness, now: Date.now(), glide,
+    lightsKey: l.key, lights: { pos: asText(l.pos), ok: asText(l.ok), strings: l.strings, flat: l.flat, sure: l.sure ? Array.from(l.sure, Boolean) : null },
+  };
+  if (settings.text) {
+    body.glyphsKey = `home:${settings.text}`;
+    body.glyphs = Object.fromEntries([...new Set([...letters(settings.text), ...'HELLO0123456789:'])].filter((ch) => drawnLetters[ch]).map((ch) => [ch, drawnLetters[ch]]));
+  }
+  clearBeat();
+  const { need } = player.set(body, count);
+  if (need.length) throw new Error(`the pattern cannot be played without its ${need.join(' and ')}`);
+  if (!again) {
+    if (steer === 'new' && look) {
+      trail = [...trail, look].slice(-TRAIL);
+      ahead = [];
+    }
+    driver = by;
+    driverSeen = Date.now();
+    playN = 0;
+  }
+  look = want;
+  live = null;
+  now.picture = null;
+  // (Music is nothing to come back to after a restart: nobody would be listening.)
+  if (!isMusic(effect)) rememberPlay(body);
+  if (!again) changed(by, key);
+}
+const isMusic = (effect) => EFFECTS.some((e) => e.id === effect && e.music);
+
+// What an older page asked for, as a look.
+const lookFrom = (body) => home.tidy({ ...nameFor(body.effect, body.settings?.genes), effect: body.effect, ...body.settings, ...(body.ink ? { ink: body.ink } : {}) });
+// An older page has chosen something (or is still moving a dial of the same).
+function olderChose(next) {
+  if (!next) return;
+  if (look && (look.effect !== next.effect || (next.effect === 'morph' && next.pattern && next.pattern !== look.pattern))) {
+    trail = [...trail, look].slice(-TRAIL);
+    ahead = [];
+  }
+  look = next;
+  round = null;
+}
+function awake() {
+  now.on = true;
+  if (fade.at !== 1 || fade.timer) fadeTo(1, 0);
+  settle();
+}
+
+const isOn = () => now.on && !(now.picture && !player.playing && now.picture.every((v) => !v));
+function power(on, seconds = 0.9) {
+  if (on === isOn() && !fade.timer) return;
+  if (on) {
+    // (The older app's "Off" is a black picture. Go back to what was playing before it.)
+    if (now.on && !isOn()) {
+      fade.at = fade.level = 0;
+      play(look || firstLook(), { again: !!look });
+    } else if (look && !player.playing) play(look, { again: true });
+    now.on = true;
+    settle();
+    fadeTo(1, seconds);
+    if (round) round.nextAt = Date.now() + round.every * 6e4;
+  } else {
+    now.on = false;
+    sleep = null;
+    stopListening();
+    fadeTo(0, seconds, settle);
+  }
+}
+const firstLook = () => home.tidy(home.home.favourites[0]) || home.tidy({ effect: 'rainbow' });
+
+// Play through a list by itself.
+function nextOfRound(by, key) {
+  const got = home.pick(round.of, round.bag, round.last);
+  if (!got) return false;
+  round.last = got.name;
+  round.nextAt = Date.now() + round.every * 6e4;
+  play(home.tidy(got.look), { by, key, glide: 4 });
+  return true;
+}
+function startRound({ of, every }, by, key) {
+  round = { of: String(of || 'favourites'), every: Math.min(240, Math.max(0.05, Number(every) || 5)), nextAt: 0, bag: [], last: look?.fav || look?.pattern };
+  if (!nextOfRound(by, key)) {
+    round = null;
+    throw new Error('there is nothing in that list yet');
+  }
+}
+
+// Music: the phone's microphone hears it, and the pictures are made here.
+const DEAF_MS = 6000;
+function stopListening() {
+  if (!ears) return;
+  const { back } = ears;
+  ears = null;
+  player.hear(null);
+  if (back && isMusic(look?.effect)) play(back, { steer: 'none' });
+  else changed();
+}
+
+// Whatever a scan's flashes, or a turn of the lights to find the front, left them at: back to the look.
+function carryOn(by, key) {
+  live = null;
+  if (look) play(look, { by, key, steer: 'none' });
+  else play(firstLook(), { by, key });
+}
+
+const SCAN_LEFT_MS = 20000; // a scan that has sent nothing for this long was left, and will not be finished
+const DIM_MS = 5 * 6e4; // going off by itself, the lights dim over the last five minutes
+setInterval(() => {
+  const t = Date.now();
+  try {
+    if (ears && t - ears.at > DEAF_MS) stopListening();
+    if (live?.kind === 'scan' && t - live.at > SCAN_LEFT_MS && look && !player.playing) carryOn('server', null);
+    if (busyWith() === 'scan') return;
+    for (const kind of home.due(t)) {
+      home.did(kind, t);
+      if (kind === 'off') power(false, 60);
+      else if (!isOn()) {
+        const { play: which } = home.home.timers.on;
+        const fav = home.home.favourites.find((f) => f.id === which);
+        if (which === 'round') startRound(home.home.round, 'server', null);
+        else if (fav) play(home.tidy({ ...fav, fav: fav.id }), { steer: now.on ? 'none' : 'new' });
+        power(true, 20);
+      }
+      console.log(`A timer: ${kind}`);
+      changed();
+    }
+    if (sleep && now.on) {
+      const left = sleep.at - t;
+      if (left <= 0) {
+        power(false, 2);
+        changed();
+      } else if (left < DIM_MS && !sleep.dimming) {
+        sleep.dimming = true;
+        fadeTo(0.12, left / 1000 / 0.88);
+      }
+    }
+    if (round && now.on && t >= round.nextAt) nextOfRound('server', null);
+  } catch (err) {
+    console.log(`The clock: ${err.message}`);
+  }
+}, 1000);
+
+// All that is going on, for the phones: sent to every open page whenever it changes.
+function nowForPhones() {
+  const shown = look && (({ ink, ...rest }) => ({ ...rest, drawn: !!(ink || rest.drawing) }))(look);
+  return {
+    rev: now.rev, by: now.by, key: now.key, on: isOn(), brightness: now.brightness, count, strings, layout: layoutNow().key,
+    look: shown, back: trail.length, ahead: ahead.length, busy: busyWith(), lights: wled ? (lightsOn ? 'on' : 'off') : 'simulated',
+    listening: ears ? { by: ears.by } : null, round: round && { of: round.of, every: round.every, nextAt: round.nextAt }, sleepAt: sleep?.at ?? null,
+    timers: home.moments(), clock: Date.now(), home: home.home.rev, build: BUILD, notice: scans.notice?.text ?? null, noticeAt: scans.notice?.at ?? null,
+  };
+}
+let telling = null;
+let toldAt = 0;
+function tellSoon() {
+  telling ??= setTimeout(() => {
+    telling = null;
+    toldAt = Date.now();
+    if (listeners.size) broadcast('now', nowForPhones());
+  }, Math.max(25, 200 - (Date.now() - toldAt)));
 }
 
 // ---- nobody home ----
@@ -300,7 +604,7 @@ let knocking = false;
 let nextKnock = null;
 
 function settle() {
-  player.rest(watching && !lightsOn && !listeners.size);
+  player.rest((!now.on && fade.at === 0) || (watching && !lightsOn && !listeners.size));
 }
 
 async function knock() {
@@ -321,12 +625,14 @@ async function knock() {
       }
       wled.wake();
       settle();
+      tellSoon();
     }
   } else if (lightsOn && ++missed >= MISSES) {
     lightsOn = false;
     console.log('The lights\' controller is not answering, so it is taken to be switched off: resting until it is back.');
     wled.rest();
     settle();
+    tellSoon();
   }
   nextKnock = setTimeout(knock, lightsOn ? KNOCK_MS.on : KNOCK_MS.off);
 }
@@ -378,6 +684,9 @@ function setLayout(n, list) {
   if (resized) {
     player.forget();
     lastPlay.body = beforeScan = null;
+    layout = null;
+    trail = trail.filter((l) => !l.ink);
+    if (look?.ink) look = null;
     now.picture = null;
     clearBeat();
   }
@@ -386,7 +695,8 @@ function setLayout(n, list) {
   broadcast('config', { count, strings });
   if (resized) {
     setFrame(dimmed(warmWhite(n)));
-    changed(null, null);
+    if (look) play(look, { by: null }); // (what was playing goes on, on the new set)
+    else changed(null, null);
   }
 }
 
@@ -399,7 +709,11 @@ try {
   console.log(err.message);
 }
 const loadViews = () => scans.load().views;
-const saveViews = (views) => scans.save({ ...scans.load(), views });
+const saveViews = (views) => {
+  scans.save({ ...scans.load(), views });
+  relayout();
+};
+const home = createHome(DATA); // favourites, drawings, timers and the rest: see home.js
 
 // Every scan leaves a recording (public/newscan.js), and nobody clears up on a NAS: only those of
 // the last few scans are kept there. Run from the source, the folder is where a developer keeps
@@ -467,6 +781,256 @@ function fromElsewhere(req) {
   }
 }
 
+// ---- what the new app may ask for ----
+
+// The scans, for a list: each with how many lights it placed, and how well it agrees with the rest
+// (how far a light typically is from where the other scans put it, as a share of the tree's height).
+const agreed = new Map();
+function apart(a, b) {
+  const key = [a.id, b.id].sort().join();
+  if (!agreed.has(key)) {
+    let far = null;
+    try {
+      far = compare(a.solved, b.solved).median ?? null;
+    } catch {}
+    agreed.set(key, far);
+  }
+  return agreed.get(key);
+}
+function mapsForPhones() {
+  const maps = mapsOf(loadViews(), count);
+  const inUse = layoutNow().map?.id;
+  const good = maps.filter((m) => m.solved && !m.flat);
+  return maps.map((m) => {
+    const others = good.filter((o) => o !== m && m.solved && !m.flat).map((o) => apart(m, o)).filter((v) => v !== null).sort((a, b) => a - b);
+    return {
+      id: m.id, name: m.name, at: m.at, flat: m.flat, views: m.views.length, inUse: m.id === inUse, lean: m.views[0].pose?.roll || 0, yaw: home.home.front[m.id] || 0,
+      located: m.solved ? m.solved.sure.filter(Boolean).length : null, seconds: m.solved?.seconds ?? null, apart: others.length > 1 ? others[others.length >> 1] : null,
+    };
+  });
+}
+
+const gone = new Map(); // scans just removed, to be put back if that was a slip
+const byHand = () => (round = null); // choosing a pattern oneself ends a round
+const ACTS = {
+  // Play a look: { look, glyphs, glide }.
+  play({ look: want, glyphs, glide }, { by, key }) {
+    const next = home.tidy(want);
+    if (!next) throw new Error('That is no pattern this can play.');
+    learnLetters(glyphs);
+    if (next.text) home.said(next.text);
+    if (ears && !isMusic(next.effect)) ears.back = null;
+    if (ears && isMusic(next.effect) && look && !isMusic(look.effect)) ears.back = look;
+    byHand();
+    play(next, { by, key, steer: ears && isMusic(look?.effect) ? 'none' : 'new', glide: Number(glide) || undefined });
+    if (sleep?.dimming) sleep = null;
+    if (!now.on || fade.at < 1) power(true, 0.6);
+  },
+  // Change the look that is playing, a dial at a time: any of its parts.
+  tweak(some, { by, key }) {
+    if (!look) return {};
+    const { glide, glyphs, brightness, ...parts } = some;
+    if (brightness !== undefined) now.brightness = share(brightness, now.brightness);
+    learnLetters(glyphs);
+    const next = home.tidy({ ...look, ...parts });
+    if (!next) throw new Error('That cannot be done to this pattern.');
+    const whole = !player.playing || next.effect !== look.effect || (parts.text !== undefined && next.text !== look.text);
+    if (whole && Object.keys(parts).length) play(next, { by, key, steer: 'none' });
+    else {
+      const { palette, speed, size, genes, mix, life } = next;
+      player.adjust({ brightness: now.brightness, ...(parts.palette !== undefined ? { palette } : {}), ...(parts.speed !== undefined ? { speed } : {}), ...(parts.size !== undefined ? { size } : {}), ...(parts.genes || parts.mix ? { genes, mix } : {}), ...(parts.life !== undefined ? { life } : {}) }, { glide: Math.min(10, Number(glide) || 0) });
+      if (parts.ink !== undefined) player.draw(next.ink ? Buffer.from(next.ink, 'base64') : null);
+      look = next;
+      if (lastPlay.body && !isMusic(next.effect)) lastPlay.body = { ...lastPlay.body, ink: next.ink ?? lastPlay.body.ink, brightness: now.brightness, settings: { ...lastPlay.body.settings, palette, speed, size, genes, mix, life } };
+      if (!player.playing && now.picture) showPicture(now.picture);
+      changed(by, key);
+    }
+  },
+  power({ on }) {
+    power(on === undefined ? !isOn() : !!on);
+    changed();
+  },
+  back(_, { by, key }) {
+    const last = trail.pop();
+    if (!last) return;
+    if (look) ahead = [...ahead, look].slice(-TRAIL);
+    byHand();
+    play(last, { by, key, steer: 'none' });
+    if (!isOn()) power(true);
+  },
+  // On to the next: forward again after going back, or the next favourite, or the next of a round.
+  next(_, { by, key }) {
+    if (round) nextOfRound(by, key);
+    else if (ahead.length) {
+      const next = ahead.pop();
+      if (look) trail = [...trail, look].slice(-TRAIL);
+      play(next, { by, key, steer: 'none' });
+    } else {
+      const favs = home.home.favourites;
+      const f = favs[(favs.findIndex((q) => q.id === look?.fav) + 1) % (favs.length || 1)];
+      if (f) play(home.tidy({ ...f, fav: f.id }), { by, key });
+    }
+    if (!isOn()) power(true);
+  },
+  round({ stop, of, every }, { by, key }) {
+    if (stop) round = null;
+    else if (round && !of && every) Object.assign(round, { every: Number(every), nextAt: Date.now() + Number(every) * 6e4 });
+    else {
+      startRound({ of, every }, by, key);
+      if (!isOn()) power(true);
+    }
+    if (round) {
+      home.home.round = { of: round.of, every: round.every };
+      home.changed();
+    }
+    changed();
+  },
+  sleep({ minutes }) {
+    const m = Number(minutes) || 0;
+    if (sleep?.dimming) fadeTo(1, 1);
+    sleep = m > 0 && isOn() ? { at: Date.now() + Math.min(m, 720) * 6e4, dimming: false } : null;
+    changed();
+  },
+  // A touch on the picture of the lights: a ring of light spreads from there on the real ones.
+  touch({ at, colour }) {
+    const three = (v, most) => Array.isArray(v) && v.length === 3 && v.every((q) => Number.isFinite(q) && Math.abs(q) <= most);
+    if (three(at, 4)) player.touch(at, three(colour, 255) ? colour : undefined);
+  },
+  // A phone listens to music: with a music pattern to show it by, or the pattern playing already.
+  listen({ look: want }, { by, key }) {
+    const next = want && home.tidy(want);
+    byHand();
+    const back = ears?.back ?? (look && !isMusic(look.effect) ? look : null);
+    ears = { by, at: Date.now(), back: next ? back : null };
+    player.hear({ level: 0, bass: 0, mid: 0, treble: 0, beat: 0, hit: false, bands: new Array(16).fill(0) });
+    if (next) {
+      play(next, { by, key, steer: 'none' });
+      ears.back = back;
+    }
+    if (!isOn()) power(true);
+    changed(by, key);
+  },
+  hush: () => stopListening(),
+  'carry-on': (_, { by, key }) => carryOn(by, key),
+
+  favourite({ look: want, name, id, place, glyphs }) {
+    learnLetters(glyphs);
+    // (One that is only being renamed keeps its look.)
+    const kept = want ? home.tidy(want) : home.home.favourites.find((f) => f.id === id);
+    if (!kept) throw new Error('That is nothing that can be kept.');
+    if (name) kept.name = String(name).slice(0, 60);
+    const { fav, ...rest } = kept;
+    const made = home.keep('favourites', { ...rest, ...(id ? { id } : {}), ...(Number.isInteger(place) ? { place } : {}) });
+    if (want && look && want.now) look = { ...look, name: rest.name, fav: made };
+    changed();
+    return { id: made };
+  },
+  'favourite-remove'({ id }) {
+    const gone = home.drop('favourites', id);
+    if (look?.fav === id) delete look.fav;
+    changed();
+    return { gone };
+  },
+  'favourite-order': ({ ids }) => (home.order('favourites', (Array.isArray(ids) ? ids : []).map(String)), changed()),
+  colours(c) {
+    const id = home.keep('colours', home.palette(c));
+    changed();
+    return { id };
+  },
+  'colours-remove'({ id }) {
+    const gone = home.drop('colours', id);
+    changed();
+    return { gone };
+  },
+  drawing({ id, ink, name, life, under, place }) {
+    const was = home.home.drawings.find((d) => d.id === id);
+    const drawn = typeof ink === 'string' ? ink : was?.ink;
+    if (!drawn || Buffer.from(drawn, 'base64').length !== count * 4) throw new Error('That drawing is for another set of lights.');
+    const made = home.keep('drawings', { ...(id ? { id } : {}), ink: drawn, count, name: String(name || was?.name || `Drawing ${home.home.drawings.length + 1}`).slice(0, 60), life: String(life || was?.life || 'still'), under: under === undefined ? was?.under ?? null : home.tidy(under), at: Date.now(), ...(Number.isInteger(place) ? { place } : {}) });
+    if (look?.ink === drawn) look = { ...look, drawing: made, name: home.home.drawings.find((d) => d.id === made).name };
+    changed();
+    return { id: made };
+  },
+  'drawing-remove'({ id }) {
+    const gone = home.drop('drawings', id);
+    changed();
+    return { gone };
+  },
+  timers(t) {
+    if (t.zone || t.lat !== undefined) home.setPlace(t);
+    home.setTimers(t);
+    changed();
+  },
+  place(p) {
+    home.setPlace(p);
+    changed();
+  },
+
+  'scan-use'({ id }) {
+    const saved = scans.load();
+    scans.save({ ...saved, use: { ...saved.use, [count]: String(id) } });
+    relayout();
+  },
+  'scan-rename'({ id, name }) {
+    saveViews(loadViews().map((v) => (v.id === id ? { ...v, name: String(name || v.name).slice(0, 60) } : v)));
+    layout = null;
+  },
+  // Where the lights are watched from (yaw, radians), and which way is up (lean, degrees).
+  'scan-stand'({ id, yaw, lean }) {
+    if (Number.isFinite(yaw)) {
+      home.home.front[id] = Math.atan2(Math.sin(yaw), Math.cos(yaw));
+      home.changed();
+    }
+    if (Number.isFinite(lean)) scans.save({ ...scans.load(), views: loadViews().map((v) => (v.id === id ? { ...v, pose: { ...v.pose, roll: Math.max(-90, Math.min(90, lean)) } } : v)) });
+    relayout();
+  },
+  'scan-remove'({ id }) {
+    const views = loadViews();
+    const at = views.findIndex((v) => v.id === id);
+    if (at < 0) throw new Error('That scan is not here any more.');
+    gone.set(id, { view: views[at], at });
+    saveViews(views.filter((v) => v.id !== id));
+  },
+  'scan-restore'({ id }) {
+    const back = gone.get(id);
+    if (!back) throw new Error('That scan is not here any more.');
+    gone.delete(id);
+    saveViews(loadViews().toSpliced(back.at, 0, back.view));
+  },
+};
+// Those that change what the lights show, and so must wait while another phone scans them.
+const LIGHTS_ACTS = new Set(['play', 'tweak', 'power', 'back', 'next', 'round', 'touch', 'listen', 'carry-on', 'sleep'].map((k) => ACTS[k]));
+
+function simply(what, value) {
+  if (busyWith() === 'scan') return 'The lights are being scanned';
+  const who = { by: 'address', key: null };
+  const plain = (s) => s.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const dim = (v) => {
+    now.brightness = share(v, now.brightness);
+    ACTS.tweak({ brightness: now.brightness }, who);
+    return `Brightness ${Math.round(now.brightness * 100)}%`;
+  };
+  if (what === 'on' || what === 'off' || what === 'toggle') {
+    ACTS.power({ on: what === 'toggle' ? undefined : what === 'on' });
+    return isOn() ? `On: ${look?.name || 'plain light'}` : 'Off';
+  }
+  if (what === 'next' || what === 'back') return (ACTS[what]({}, who), look?.name || 'Nothing');
+  if (what === 'brightness') return dim(Number(value) / 100);
+  if (what === 'dim') return dim(Math.max(0.01, now.brightness * 0.5));
+  if (what === 'bright') return dim(Math.max(0.02, now.brightness * 2));
+  if (what === 'sleep') return (ACTS.sleep({ minutes: Number(value) }), sleep ? `Off in ${value} minutes` : 'Staying on');
+  if (what === 'favourites') return (ACTS.round({ of: 'favourites', every: Number(value) || home.home.round.every }, who), 'Playing your favourites');
+  if (what === 'play' && value) {
+    const want = plain(value);
+    const all = [...home.home.favourites.map((f) => ({ ...f, fav: f.id })), ...PATTERNS.map((p) => lookOf(p))];
+    const hit = all.find((l) => plain(l.name) === want) || all.find((l) => plain(l.name).startsWith(want)) || all.find((l) => plain(l.name).includes(want));
+    if (!hit) return `There is no pattern called ${value}`;
+    ACTS.play({ look: hit }, who);
+    return `Playing ${hit.name}`;
+  }
+  return null;
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const route = `${req.method} ${url.pathname}`;
@@ -480,6 +1044,7 @@ async function handle(req, res) {
     });
     emit(res, 'config', { count, strings });
     emit(res, 'frame', frame.toString('base64'));
+    emit(res, 'now', nowForPhones());
     listeners.add(res);
     settle();
     req.on('close', () => {
@@ -546,11 +1111,15 @@ async function handle(req, res) {
     }
     if (!timed && (lastPlay.body || now.picture)) beforeScan = toRemember();
     lastPlay.body = null;
+    ears = null;
+    awake();
     live = { kind: !timed ? 'scan' : req.headers['x-kind'] === 'music' ? 'music' : 'picture', at: Date.now(), by: client };
     if (timed) {
       // It comes at full brightness, and says how bright it should be.
       now.brightness = share(req.headers['x-brightness'], 1);
       now.picture = body;
+      // (A drawing made on an older page has no name. Black is its way of saying "Off".)
+      if (live.kind === 'picture' && body.some((v) => v)) olderChose(home.tidy({ name: 'A drawing', effect: BLANK.id, ink: Buffer.from(Array.from({ length: count }, (_, i) => [...body.subarray(i * 3, i * 3 + 3), body[i * 3] || body[i * 3 + 1] || body[i * 3 + 2] ? 255 : 0]).flat()).toString('base64') }));
       later(dimmed(body), made, client);
     } else {
       now.picture = null;
@@ -581,8 +1150,11 @@ async function handle(req, res) {
       if (made.need?.length) return json(res, 200, made);
       rememberPlay(body);
       live = null;
+      ears = null;
       now.picture = null;
       now.brightness = share(body.brightness, 1);
+      olderChose(lookFrom(body));
+      awake();
       changed(client, body.key ?? null);
       return json(res, 200, { ...made, rev: now.rev });
     } catch (err) {
@@ -601,6 +1173,7 @@ async function handle(req, res) {
     for (const k of ['palette', 'brush']) if (typeof body[k] === 'string') some[k] = body[k].slice(0, 40);
     for (const k of ['speed', 'size']) if (Number(body[k]) > 0 && Number(body[k]) < 100) some[k] = Number(body[k]);
     now.brightness = share(body.brightness, now.brightness);
+    if (look) look = home.tidy({ ...look, ...some }) || look;
     if (player.playing) {
       player.adjust({ ...some, brightness: now.brightness });
       if (lastPlay.body) lastPlay.body = { ...lastPlay.body, settings: { ...lastPlay.body.settings, ...some }, brightness: now.brightness };
@@ -624,6 +1197,7 @@ async function handle(req, res) {
       frames: body.frames, // from a walk-around scan: the lights as seen from other spots along the walk
       more: body.more, // and from many in-between spots, used to refine the 3D map
       solved: body.solved, // from the new scan: the lights' places as it worked them out
+      at: Number(body.at) || (body.id ? undefined : Date.now()), // when it was made
     };
     const at = views.findIndex((v) => v.id === view.id);
     if (at >= 0) views[at] = view;
@@ -657,7 +1231,68 @@ async function handle(req, res) {
     const saved = scans.load();
     saved.use = { ...saved.use, [String(body.count)]: body.map ? String(body.map).slice(0, 60) : undefined };
     scans.save(saved);
+    relayout();
     return json(res, 200, { ok: true });
+  }
+
+  // ---- the new app (public/new) ----
+
+  if (route === 'GET /api/now') return json(res, 200, nowForPhones());
+  if (route === 'GET /api/layout') return json(res, 200, layoutForPhones());
+  if (route === 'GET /api/home') return json(res, 200, { ...home.home, moments: home.moments() });
+  if (route === 'GET /api/maps') return json(res, 200, mapsForPhones());
+  if (req.method === 'POST' && url.pathname.startsWith('/api/home/')) {
+    const what = url.pathname.slice('/api/home/'.length);
+    const act = Object.hasOwn(ACTS, what) && ACTS[what];
+    if (!act) return json(res, 404, { error: 'no such thing to do' });
+    const raw = await readBody(req, 8e6);
+    const body = raw.length ? JSON.parse(raw) : {};
+    const who = { by: req.headers['x-client'] || 'unknown', key: req.headers['x-key'] || null };
+    if (LIGHTS_ACTS.has(act) && mustWait(who.by)) return json(res, 423, { error: 'Another phone is scanning the lights.', busy: 'scan' });
+    stir();
+    const said = act(body || {}, who);
+    return json(res, 200, { ok: true, ...said, now: nowForPhones() });
+  }
+  // What a phone hears, thirty times a second: 22 bytes, being level, bass, mid, treble, beat, whether
+  // a beat has just landed, and the loudness of 16 bands from low to high.
+  if (route === 'POST /api/heard') {
+    const b = await readBody(req, 100);
+    if (!ears || ears.by !== req.headers['x-client'] || b.length !== 22) return json(res, 409, { error: 'nobody is listening' });
+    ears.at = Date.now();
+    const v = Array.from(b, (n) => n / 255);
+    player.hear({ level: v[0], bass: v[1], mid: v[2], treble: v[3], beat: v[4], hit: b[5] > 0, bands: v.slice(6) });
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  // A copy of everything, to keep somewhere else, and to put back.
+  if (route === 'GET /api/copy') {
+    res.setHeader('Content-Disposition', `attachment; filename="smart-lights-${new Date().toISOString().slice(0, 10)}.json"`);
+    return json(res, 200, { what: 'smart-lights copy', made: Date.now(), scans: scans.load(), home: home.home, letters: drawnLetters });
+  }
+  if (route === 'POST /api/copy') {
+    const copy = JSON.parse(await readBody(req, 6e7));
+    if (copy?.what !== 'smart-lights copy' || !Array.isArray(copy.scans?.views) || !Array.isArray(copy.home?.favourites)) return json(res, 400, { error: 'That file is not a copy of these lights.' });
+    scans.save(copy.scans); // (how things were before is kept: see store.js)
+    const { rev, key } = home.home;
+    Object.assign(home.home, copy.home, { rev, key });
+    home.changed();
+    learnLetters(copy.letters);
+    relayout();
+    changed();
+    return json(res, 200, { ok: true });
+  }
+
+  // Simple addresses, for a phone's shortcuts, a button on the wall, or a voice: /do/<key>/on, off,
+  // toggle, next, back, dim, bright, brightness/40, sleep/30, play/<name of a favourite or pattern>.
+  // The key keeps other web pages from guessing them.
+  const asked = /^\/do\/([0-9a-f]+)\/([a-z]+)(?:\/(.+))?$/.exec(url.pathname);
+  if (asked && (req.method === 'GET' || req.method === 'POST')) {
+    const said = asked[1] === home.home.key ? (stir(), simply(asked[2], asked[3] && decodeURIComponent(asked[3]))) : null;
+    res.writeHead(said ? 200 : 404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(said || 'No such address');
+    return;
   }
 
   // A film of a scan, sent by the phone so a scan that went badly can be studied afterwards.
@@ -825,8 +1460,9 @@ if (wled) {
     count = saved.count;
     strings = saved.strings;
   }
-  if (!resume(saved)) frame = dimmed(warmWhite(count));
+  if (!resume(saved)) frame = whole = dimmed(warmWhite(count));
   frame ??= Buffer.alloc(count * 3); // (an effect is playing: its first frame is a moment away)
+  whole ??= frame;
   if (!player.playing) wled?.send(frame);
 }
 if (watching) knock();
