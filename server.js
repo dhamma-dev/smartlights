@@ -981,7 +981,7 @@ const ACTS = {
       home.home.front[id] = Math.atan2(Math.sin(yaw), Math.cos(yaw));
       home.changed();
     }
-    if (Number.isFinite(lean)) scans.save({ ...scans.load(), views: loadViews().map((v) => (v.id === id ? { ...v, pose: { ...v.pose, roll: Math.max(-90, Math.min(90, lean)) } } : v)) });
+    if (Number.isFinite(lean)) scans.save({ ...scans.load(), views: loadViews().map((v) => (v.id === id ? { ...v, pose: { ...v.pose, roll: Math.max(-180, Math.min(180, lean)) } } : v)) });
     relayout();
   },
   'scan-remove'({ id }) {

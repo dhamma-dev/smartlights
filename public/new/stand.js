@@ -31,7 +31,8 @@ export function openStand() {
   const canvas = h('canvas', { class: 'stand', 'aria-label': 'The lights, seen from where you watch. Drag to turn them.' });
   const turn = turnable(canvas, { yaw: 0 });
   const around = bar({ label: 'Turn', min: -180, max: 180, value: 0, onmove: (v) => ((turn.yaw = v * rad), (turn.spin = 0)) });
-  const up = bar({ label: 'Lean', min: -30, max: 30, value: lean, say: sideways, onmove: (v) => (lean = v) });
+  const most = Math.max(30, Math.ceil(Math.abs(lean))); // (the older app's slider goes right round)
+  const up = bar({ label: 'Lean', min: -most, max: most, value: lean, say: sideways, onmove: (v) => (lean = v) });
   const straight = h('button', { class: 'pill', style: { background: 'var(--up2)' }, onclick: () => up.set((lean = 0), true) }, 'Stand it straight');
   const saved = async () => {
     const next = { yaw: was.yaw + turn.yaw, lean };
