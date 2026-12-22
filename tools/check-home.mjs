@@ -199,24 +199,28 @@ async function byItself() {
   const zone = 'America/Toronto';
   const day = { y: 2026, m: 12, d: 21 };
   const sun = sunset(day, 43.7, -79.4);
-  const s = await withScan(at(sun - 5000));
+  // (Everything must be ready before the moment comes, and a busy machine takes longer about it.)
+  const began = performance.now();
+  await (await withScan()).stop();
+  const ready = 4000 + 4 * (performance.now() - began);
+  const s = await withScan(at(sun - ready));
   await s.do('play', { look: look('plain-one', { palette: '#00ff00' }) });
   await s.do('power', { on: false });
   await s.do('timers', { zone, on: { set: true, at: 'dusk', play: 'last' }, off: { set: true, at: '23:00' } });
   let now = await s.get('/api/now');
   check(!now.on && Math.abs(now.timers.on - sun) < 1000 && now.timers.off === moment(day, 23, 0, zone), 'the next dusk and the next eleven o\'clock are known');
-  const on = await until(async () => (await s.get('/api/now')).on, 9000);
+  const on = await until(async () => (await s.get('/api/now')).on, ready + 5000);
   await wait(1500);
   const low = s.last()[1];
   await wait(3000);
   check(on && s.last()[1] > low && s.last()[1] < 255, `at dusk they come on by themselves, slowly (${low}, then ${s.last()[1]})`);
 
-  const t = await withScan(at(moment(day, 23, 0, zone) - 4000));
+  const t = await withScan(at(moment(day, 23, 0, zone) - ready));
   await t.do('play', { look: look('plain-one') });
   await t.do('timers', { zone, off: { set: true, at: '23:00' } });
   await t.stop('SIGTERM');
   await t.start();
-  const off = await until(async () => !(await t.get('/api/now')).on, 9000);
+  const off = await until(async () => !(await t.get('/api/now')).on, ready + 5000);
   check(off, 'at eleven they go off, whatever is about');
   await t.do('power', { on: true });
   await wait(2500);
