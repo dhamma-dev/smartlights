@@ -145,8 +145,10 @@ async function phones() {
   check(now.effect === 'morph' && now.by === 'one' && now.key === 'one:a' && now.settings.genes.length === preset('Quarters').genes.length && now.fresh === false, 'a second phone can see what is playing, and who chose it');
 
   const { status } = await s.send('/api/adjust', { brightness: 0.25 }, { 'X-Client': 'two' });
-  await wait(100);
   const dim = await s.get('/api/state');
+  // (It glides there, in half a second or so; and once there, it stays.)
+  await until(async () => most(await s.frame()) <= 64);
+  await wait(300);
   check(status === 200 && dim.brightness === 0.25 && dim.effect === 'morph' && dim.by === 'one' && dim.rev > now.rev && most(await s.frame()) <= 64, 'it can dim the lights, and the pattern stays the first phone\'s');
   await s.send('/api/adjust', { palette: 'holly', speed: 2, size: 0.5, brightness: 'x', genes: [1], effect: 'fire' }, { 'X-Client': 'two' });
   const set = await s.get('/api/state');
@@ -273,7 +275,7 @@ async function nonsense() {
   }, { trouble: (err) => (trouble = err) });
   console.log = () => {};
   player.set(play('rainbow'), N);
-  await wait(600);
+  await until(() => calls > 8 || trouble || escaped);
   const onward = player.playing && !trouble && calls > 8;
   fails = () => true;
   await until(() => trouble || escaped, 4000);
