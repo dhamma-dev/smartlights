@@ -165,7 +165,23 @@ function showNotice() {
   const mine = localStorage.getItem('notice-read');
   if (link.layout?.guess) box.replaceChildren(h('button', { class: 'pill small', onclick: () => go('lights') }, 'Scan the lights to fit your tree'));
   else if (n?.notice && String(n.noticeAt) !== mine) box.replaceChildren(h('button', { class: 'pill small warn', onclick: () => (localStorage.setItem('notice-read', n.noticeAt), toast(n.notice, null, null, 14), showNotice()) }, 'About your scans'));
+  else if (lyingOver()) box.replaceChildren(h('button', { class: 'pill small warn', onclick: standUp }, `Leaning ${Math.abs(Math.round(link.layout.lean))}°. Stand it up`));
   else box.replaceChildren();
+}
+
+// A scan knows which way is up, from the phone. So one that is leant far over was most likely
+// knocked: the older app's Turn slider keeps whatever it is let go at. Undo says it was meant.
+const lyingOver = () => {
+  const l = link.layout;
+  return !!l?.map && !l.flat && Math.abs(l.lean || 0) >= 25 && localStorage.getItem('lean-meant') !== `${l.map.id} ${l.lean}`;
+};
+async function standUp() {
+  const { map: { id }, lean } = link.layout;
+  if (!(await link.do('scan-stand', { id, lean: 0 }).catch(() => null))) return;
+  toast('It stands straight again.', 'Undo', () => {
+    localStorage.setItem('lean-meant', `${id} ${lean}`);
+    link.do('scan-stand', { id, lean }).catch(() => {});
+  }, 10);
 }
 
 // ---- news from the server ----
