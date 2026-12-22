@@ -49,7 +49,9 @@ If the controller stops answering (three knocks on its web port, ten seconds apa
 
 ### What is kept
 
-Everything the server saves is in `/data` (the `smartlights-data` volume): the scans (`calibration.json`), the https certificate, and what was last playing.
+Everything the server saves is in `/data` (the `smartlights-data` volume): the scans (`calibration.json`), the https certificate, what was last playing, and recordings of the last ten scans.
+
+Copies of the scans are kept beside them, in `scan-copies`: the latest, how they were before the last change, and how they were at the start of each of the last seven days on which they changed. If the scans cannot be read, the best copy takes their place and the app says so. To go back to a copy yourself, put it in place of `calibration.json`.
 
 `/data` can instead be a folder of the NAS's own (`/volume1/docker/smartlights:/data`, say). If that folder belongs to somebody else, the container hands it to the user the server runs as when it starts; set `PUID` and `PGID` to the folder's owner to keep it theirs.
 
@@ -90,3 +92,5 @@ node tools/bench.mjs recordings/*.json
 ```
 
 goes through each as the phone would have and says how many lights were placed, how soon, and how far each ended up from where it really is. (From one spot nothing can be placed: the scan then keeps the lights flat, as seen from there, and that is marked in degrees.)
+
+`npm test` runs every check there is, in about half a minute. GitHub runs the same before it publishes an image.

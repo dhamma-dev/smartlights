@@ -16,6 +16,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createWledOutput, readLayout, totalLights, answers } from './wled.js';
 import { createPlayer } from './player.js';
+import { createScans, replaceFile } from './store.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
@@ -68,7 +69,7 @@ if (askable) {
     count = asked.reduce((a, b) => a + b, 0);
   }
 }
-let frame = warmWhite(count);
+let frame = null; // what the lights show: settled at the start, once it is known what they were doing
 const listeners = new Set();
 
 function warmWhite(n) {
@@ -149,54 +150,137 @@ function setFrame(buf) {
   wled?.send(frame);
 }
 
-let playN = 0; // the number on the request that last asked for an effect to be played here
-const player = createPlayer((buf) => setFrame(buf)); // plays effects here, when a phone asks (player.js)
+// ---- what the lights are doing ----
+//
+// This program knows it, and any number of phones may ask (/api/state). A phone that has just been
+// opened shows what is playing and changes nothing until its user does.
 
-// What is being played here is written down, so that if this program is stopped and started again
-// (a restart, a new version, the laptop waking badly) the lights carry on as they were, with the
-// phone that asked still asleep in a pocket.
+let playN = 0; // the number on the request that last asked for an effect to be played here
+// Plays effects here, when a phone asks (player.js).
+const player = createPlayer((buf) => setFrame(buf), {
+  // The pattern cannot be played: a plain light instead, and it is not taken up again on a restart.
+  trouble() {
+    lastPlay.body = null;
+    driver = null;
+    showPicture(warmWhite(count));
+    changed('server', null);
+  },
+});
+
+const now = {
+  rev: Date.now(), // goes up with every change, so a phone can tell whether there is anything new
+  by: null, // the phone that chose what is showing
+  key: null, // and which opening of its page that was
+  brightness: 1,
+  picture: null, // with no effect playing: the drawing from a phone (black for "Off"), at full brightness
+};
+// What a phone is sending frames for, if one is: { kind: 'scan', 'music' or 'picture', at, by }.
+let live = null;
+const QUIET_MS = 3000; // a phone sending nothing for this long has finished, or gone
+// 'scan' while a phone is blinking the lights to map them, 'music' while one plays them by ear.
+const busyWith = () => (live && live.kind !== 'picture' && Date.now() - live.at < QUIET_MS ? live.kind : null);
+// Whether `client` must wait: a scan is not to be broken into, not even by a tap.
+const mustWait = (client) => busyWith() === 'scan' && live.by !== client;
+
+const share = (v, otherwise) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Math.min(1, Math.max(0, Number(v))) : otherwise);
+const dimmed = (buf) => (now.brightness === 1 ? buf : Buffer.from(buf.map((v) => v * now.brightness)));
+
+function showPicture(buf) {
+  now.picture = Buffer.from(buf);
+  clearBeat();
+  setFrame(dimmed(now.picture));
+}
+
+function changed(by, key) {
+  now.rev++;
+  if (by !== undefined) {
+    now.by = by;
+    now.key = key;
+  }
+  rememberSoon();
+}
+
+// It is written down, so that if this program is stopped and started again (a restart, a new
+// version, a power cut) the lights carry on as they were, off if they were off, with the phone
+// that asked still asleep in a pocket.
 const PLAY_FILE = process.env.PLAY_FILE || path.join(DATA, `.last-play-${PORT}.json`);
-const lastPlay = {}; // the last request, whole
+const lastPlay = { body: null }; // the last request to play an effect, whole
 const sentOnce = {}; // the layout, letters and map points, which a phone sends once and afterwards only names
 let saving = null;
-function rememberPlay(body, client) {
+function rememberPlay(body) {
   for (const part of ['lights', 'glyphs', 'points']) {
     const key = body[`${part}Key`];
     if (body[part] !== undefined) sentOnce[part] = { key, value: body[part] };
     else if (key !== undefined && sentOnce[part]?.key === key) body[part] = sentOnce[part].value;
   }
   lastPlay.body = body;
-  lastPlay.driver = client;
-  lastPlay.at = Date.now();
-  clearTimeout(saving);
-  saving = setTimeout(() => fs.writeFile(PLAY_FILE, JSON.stringify(lastPlay), () => {}), 500);
 }
-function forgetPlay() {
-  if (!lastPlay.body) return;
-  lastPlay.body = null;
+let beforeScan = null; // a scan's flashes are nothing to come back to: what was so before it is
+const toRemember = () => (!lastPlay.body && !now.picture && beforeScan) || JSON.stringify({
+  body: lastPlay.body, picture: lastPlay.body ? null : now.picture?.toString('base64') ?? null,
+  brightness: now.brightness, driver: now.by, key: now.key, count, strings, at: Date.now(),
+});
+// Written once things have been still for half a second: a slider being dragged, or music, would
+// otherwise keep a disk busy. (And without holding up the lights, whose frames go on meanwhile.)
+let writing = Promise.resolve();
+function rememberSoon() {
   clearTimeout(saving);
-  fs.rm(PLAY_FILE, { force: true }, () => {});
+  saving = setTimeout(() => {
+    saving = null;
+    writing = writing.then(async () => {
+      await fs.promises.writeFile(`${PLAY_FILE}.next`, toRemember());
+      await fs.promises.rename(`${PLAY_FILE}.next`, PLAY_FILE);
+    }).catch(() => {});
+  }, 500);
 }
-function resumePlay() {
-  let saved;
+function readRemembered() {
   try {
-    saved = JSON.parse(fs.readFileSync(PLAY_FILE, 'utf8'));
+    return JSON.parse(fs.readFileSync(PLAY_FILE, 'utf8')) || {};
   } catch {
-    return;
+    return {};
   }
-  if (!saved?.body) return;
+}
+// Carry on with what was playing. False if there is nothing to carry on with.
+function resume(saved) {
+  now.brightness = share(saved.brightness ?? saved.body?.brightness, 1);
   try {
-    // (A pattern that was drifting has drifted on for as long as this program was away.)
-    if (Number.isFinite(saved.body.now)) saved.body.now += Date.now() - saved.at;
-    const made = player.set(saved.body, count);
-    if (made.need?.length) return;
-    Object.assign(lastPlay, saved, { at: Date.now() });
-    driver = saved.driver;
-    driverSeen = Date.now();
-    console.log(`Carrying on with what was playing: ${saved.body.effect}`);
+    if (saved.body) {
+      // (A pattern that was drifting has drifted on for as long as this program was away.)
+      if (Number.isFinite(saved.body.now)) saved.body.now += Date.now() - saved.at;
+      if (player.set(saved.body, count).need?.length) return false;
+      lastPlay.body = saved.body;
+      console.log(`Carrying on with what was playing: ${saved.body.effect}`);
+    } else {
+      const picture = Buffer.from(saved.picture || '', 'base64');
+      if (picture.length !== count * 3) return false;
+      now.picture = picture;
+      frame = dimmed(picture);
+      console.log(picture.some((v) => v) ? 'Carrying on with the drawing that was showing' : 'The lights were off, and stay off');
+    }
   } catch (err) {
     console.log(`Could not carry on with what was playing (${err.message})`);
+    return false;
   }
+  driver = now.by = saved.driver ?? null;
+  now.key = saved.key ?? saved.body?.key ?? null;
+  driverSeen = Date.now();
+  return true;
+}
+
+// All a phone needs to show what the lights are doing.
+function stateNow() {
+  const playing = player.now;
+  return {
+    rev: now.rev, by: now.by, key: now.key, count, strings,
+    brightness: now.brightness,
+    effect: playing?.effect ?? null,
+    settings: playing?.settings ?? null,
+    drift: playing?.drifting ? lastPlay.body?.settings?.drift?.seed ?? null : null,
+    ink: playing ? lastPlay.body?.ink ?? null : null,
+    picture: playing ? null : now.picture?.toString('base64') ?? null,
+    busy: busyWith(),
+    fresh: !playing && !now.picture && !now.by, // nothing has been asked for yet
+  };
 }
 
 // ---- nobody home ----
@@ -284,6 +368,8 @@ function health() {
     ...(secure.on ? {} : { httpsWhyNot: secure.why }),
     lights: wled ? (lightsOn ? 'on' : 'off') : 'simulated',
     playing: player.playing,
+    notice: scans.notice?.text ?? null,
+    noticeAt: scans.notice?.at ?? null,
   };
 }
 
@@ -291,33 +377,40 @@ function setLayout(n, list) {
   const resized = n !== count;
   if (resized) {
     player.forget();
-    forgetPlay();
+    lastPlay.body = beforeScan = null;
+    now.picture = null;
+    clearBeat();
   }
   count = n;
   strings = list;
   broadcast('config', { count, strings });
-  if (resized) setFrame(warmWhite(n));
+  if (resized) {
+    setFrame(dimmed(warmWhite(n)));
+    changed(null, null);
+  }
 }
 
 // ---- saved viewpoints ----
 
-// The scans file: every saved viewpoint, and which map each set of lights is using.
-function loadSaved() {
-  try {
-    const saved = JSON.parse(fs.readFileSync(CAL_FILE, 'utf8'));
-    if (Array.isArray(saved.views)) return saved;
-    // A file from before there were several viewpoints holds just one calibration.
-    if (saved.points) return { views: [{ id: 'first', name: 'Viewpoint 1', ...saved }] };
-  } catch {}
-  return { views: [] };
+const scans = createScans(CAL_FILE); // see store.js
+try {
+  scans.load(); // (if the file is damaged, it is put right now, before a phone asks how things are)
+} catch (err) {
+  console.log(err.message);
 }
+const loadViews = () => scans.load().views;
+const saveViews = (views) => scans.save({ ...scans.load(), views });
 
-function loadViews() {
-  return loadSaved().views;
-}
-
-function saveViews(views) {
-  fs.writeFileSync(CAL_FILE, JSON.stringify({ ...loadSaved(), views }));
+// Every scan leaves a recording (public/newscan.js), and nobody clears up on a NAS: only those of
+// the last few scans are kept there. Run from the source, the folder is where a developer keeps
+// recordings to try things out on, so nothing is ever removed from it. KEEP_RECORDINGS=<scans>
+// sets the number, 0 for all of them.
+const KEEP_RECORDINGS = Number(process.env.KEEP_RECORDINGS ?? (process.env.DATA_DIR ? 10 : 0)) || 0;
+function tidyRecordings(folder) {
+  if (!KEEP_RECORDINGS) return;
+  const names = fs.readdirSync(folder).filter((name) => /^\d+\.(mp4|webm|json)$/.test(name));
+  const scansKept = [...new Set(names.map(parseFloat))].sort((a, b) => b - a).slice(0, KEEP_RECORDINGS);
+  for (const name of names) if (!scansKept.includes(parseFloat(name))) fs.rmSync(path.join(folder, name), { force: true });
 }
 
 // ---- http ----
@@ -358,9 +451,26 @@ function sendFile(res, file) {
   });
 }
 
+// Any web page open in a browser at home can send requests here, whatever site it came from. The
+// browser says which site that was; only this server's own pages may change anything. (The tools
+// are no page, and say nothing. Behind a proxy, the address the page was asked for by comes in
+// x-forwarded-host, which a page from elsewhere cannot set.)
+function fromElsewhere(req) {
+  if (req.headers['sec-fetch-site'] === 'cross-site') return true;
+  const { origin } = req.headers;
+  if (origin === undefined) return false;
+  try {
+    const from = new URL(origin);
+    return ![req.headers.host, req.headers['x-forwarded-host']].some((host) => host && new URL(`${from.protocol}//${host}`).host === from.host);
+  } catch {
+    return true; // ("null", from a page that will not say)
+  }
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const route = `${req.method} ${url.pathname}`;
+  if (req.method !== 'GET' && req.method !== 'HEAD' && fromElsewhere(req)) return json(res, 403, { error: 'only the lights\' own pages may change anything' });
 
   if (route === 'GET /api/events') {
     res.writeHead(200, {
@@ -410,33 +520,44 @@ async function handle(req, res) {
     if (body.length !== count * 3) {
       return json(res, 400, { error: `expected ${count * 3} bytes, got ${body.length}`, count });
     }
-    // Only one device drives the lights at a time. A device takes over when its user touches it
-    // or starts a calibration ("x-take"); the others are told to stand down until they are touched.
+    // Only one device drives the lights at a time. A device takes over when its user changes
+    // something or starts a scan ("x-take"); the others are told to stand down, and follow.
     // A driver that has sent nothing for a while has gone away, and anyone may step in.
     const client = req.headers['x-client'] || 'unknown';
+    if (mustWait(client)) return json(res, 423, { error: 'another device is scanning the lights', busy: 'scan' });
     // (While an effect is playing here its phone may be asleep, and is still the one driving.)
     if (req.headers['x-take'] || !driver || (!player.playing && Date.now() - driverSeen > 10000)) driver = client;
     if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
     driverSeen = Date.now();
     stir();
-    note(pace.arrived, performance.now());
+    // Frames that say when they were made are pictures for people: a drawing, black for "Off", or
+    // music. The rest are flashes for the camera.
     const made = Number(req.headers['x-t']);
+    const timed = req.headers['x-t'] !== undefined && Number.isFinite(made);
     if (player.playing) {
       // A frame sent before the phone asked for an effect to be played here: too late. (Each
-      // thing a phone sends is numbered, "x-n".)
-      if (Number(req.headers['x-n']) < playN) {
+      // thing a page sends is numbered, "x-n", by a count of its own.)
+      if ((req.headers['x-key'] || null) === now.key && Number(req.headers['x-n']) < playN) {
         res.writeHead(204);
         res.end();
         return;
       }
       player.stop(); // the phone is drawing the frames itself again
-      forgetPlay();
     }
-    if (req.headers['x-t'] !== undefined && Number.isFinite(made)) later(body, made, client);
-    else {
+    if (!timed && (lastPlay.body || now.picture)) beforeScan = toRemember();
+    lastPlay.body = null;
+    live = { kind: !timed ? 'scan' : req.headers['x-kind'] === 'music' ? 'music' : 'picture', at: Date.now(), by: client };
+    if (timed) {
+      // It comes at full brightness, and says how bright it should be.
+      now.brightness = share(req.headers['x-brightness'], 1);
+      now.picture = body;
+      later(dimmed(body), made, client);
+    } else {
+      now.picture = null;
       clearBeat();
       setFrame(body);
     }
+    changed(client, req.headers['x-key'] || null);
     res.writeHead(204);
     res.end();
     return;
@@ -448,6 +569,7 @@ async function handle(req, res) {
   if (route === 'POST /api/play') {
     const body = JSON.parse(await readBody(req, 8e6));
     const client = req.headers['x-client'] || 'unknown';
+    if (mustWait(client)) return json(res, 423, { error: 'another device is scanning the lights', busy: 'scan' });
     if (req.headers['x-take'] || !driver || (!player.playing && Date.now() - driverSeen > 10000)) driver = client;
     if (client !== driver) return json(res, 423, { error: 'another device is driving the lights' });
     driverSeen = Date.now();
@@ -456,12 +578,37 @@ async function handle(req, res) {
       clearBeat();
       playN = Number(req.headers['x-n']) || 0;
       const made = player.set(body, count);
-      if (!made.need?.length) rememberPlay(body, client);
-      return json(res, 200, made);
+      if (made.need?.length) return json(res, 200, made);
+      rememberPlay(body);
+      live = null;
+      now.picture = null;
+      now.brightness = share(body.brightness, 1);
+      changed(client, body.key ?? null);
+      return json(res, 200, { ...made, rev: now.rev });
     } catch (err) {
       return json(res, 400, { error: err.message, count });
     }
   }
+
+  // Change how the lights are, whoever chose what is playing: any of { brightness, palette, speed,
+  // size, brush }. Only what is named is changed, so a phone that has been asleep cannot bring
+  // back old settings along with it.
+  if (route === 'POST /api/adjust') {
+    const body = JSON.parse(await readBody(req, 1e4)) || {};
+    if (mustWait(req.headers['x-client'] || 'unknown')) return json(res, 423, { error: 'another device is scanning the lights', busy: 'scan' });
+    stir();
+    const some = {};
+    for (const k of ['palette', 'brush']) if (typeof body[k] === 'string') some[k] = body[k].slice(0, 40);
+    for (const k of ['speed', 'size']) if (Number(body[k]) > 0 && Number(body[k]) < 100) some[k] = Number(body[k]);
+    now.brightness = share(body.brightness, now.brightness);
+    if (player.playing) {
+      player.adjust({ ...some, brightness: now.brightness });
+      if (lastPlay.body) lastPlay.body = { ...lastPlay.body, settings: { ...lastPlay.body.settings, ...some }, brightness: now.brightness };
+    } else if (now.picture) showPicture(now.picture);
+    changed();
+    return json(res, 200, { rev: now.rev });
+  }
+  if (route === 'GET /api/state') return json(res, 200, stateNow());
 
   // Saved viewpoints: each is one calibration (where every light sits in the camera picture)
   // taken from one spot, with a name.
@@ -503,13 +650,13 @@ async function handle(req, res) {
 
   // Which map the lights are using: one whole scan, or the separate viewpoints together. Kept
   // here, by number of lights, so every phone and page agrees.
-  if (route === 'GET /api/use') return json(res, 200, loadSaved().use || {});
+  if (route === 'GET /api/use') return json(res, 200, scans.load().use || {});
 
   if (route === 'POST /api/use') {
     const body = JSON.parse(await readBody(req, 1e4));
-    const saved = loadSaved();
+    const saved = scans.load();
     saved.use = { ...saved.use, [String(body.count)]: body.map ? String(body.map).slice(0, 60) : undefined };
-    fs.writeFileSync(CAL_FILE, JSON.stringify(saved));
+    scans.save(saved);
     return json(res, 200, { ok: true });
   }
 
@@ -521,6 +668,7 @@ async function handle(req, res) {
     const body = await readBody(req, 2e8);
     fs.writeFileSync(path.join(films, film[1]), body);
     console.log('[recording]', film[1], body.length, 'bytes');
+    tidyRecordings(films);
     res.writeHead(204);
     res.end();
     return;
@@ -614,28 +762,40 @@ function lanAddresses() {
 // In a container the addresses seen here are not the ones phones use, so CERT_NAMES lists those:
 // the machine's address on the network, and any name it goes by ("192.168.1.20,nas.local").
 const CERT_NAMES = (process.env.CERT_NAMES || '').split(',').map((s) => s.trim()).filter(Boolean);
+const RENEW_DAYS = 30;
 function loadCert(ips) {
   const keyFile = path.join(CERT_DIR, 'key.pem');
   const certFile = path.join(CERT_DIR, 'cert.pem');
   const namesFile = path.join(CERT_DIR, 'names.txt');
   // A certificate is made once and kept, so a phone is asked to accept it only once; a new one is
-  // made only if the names asked for have changed.
+  // made only if the names asked for have changed, or this one is about to run out.
   let namesWere = '';
+  let left = 0; // days
   try {
     namesWere = fs.readFileSync(namesFile, 'utf8');
+    const cert = new crypto.X509Certificate(fs.readFileSync(certFile));
+    if (cert.checkPrivateKey(crypto.createPrivateKey(fs.readFileSync(keyFile)))) left = (Date.parse(cert.validTo) - Date.now()) / 864e5;
   } catch {}
-  if (!fs.existsSync(keyFile) || !fs.existsSync(certFile) || namesWere !== CERT_NAMES.join(',')) {
+  if (!(left > RENEW_DAYS) || namesWere !== CERT_NAMES.join(',')) {
     fs.mkdirSync(CERT_DIR, { recursive: true });
     const named = CERT_NAMES.map((name) => `${net.isIP(name) ? 'IP' : 'DNS'}:${name}`);
     const san = [...new Set(['DNS:localhost', 'IP:127.0.0.1', ...ips.map((ip) => `IP:${ip}`), ...named])].join(',');
-    execFileSync(
-      'openssl',
-      ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
-        '-keyout', keyFile, '-out', certFile,
-        '-subj', '/CN=smartlights', '-addext', `subjectAltName=${san}`],
-      { stdio: 'ignore' },
-    );
-    fs.writeFileSync(namesFile, CERT_NAMES.join(','));
+    try {
+      execFileSync(
+        'openssl',
+        ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
+          '-keyout', `${keyFile}.new`, '-out', `${certFile}.new`,
+          '-subj', '/CN=smartlights', '-addext', `subjectAltName=${san}`],
+        { stdio: 'ignore' },
+      );
+      fs.renameSync(`${keyFile}.new`, keyFile);
+      fs.renameSync(`${certFile}.new`, certFile);
+      fs.writeFileSync(namesFile, CERT_NAMES.join(','));
+      if (left > 0 && left <= RENEW_DAYS) console.log('The https certificate was about to run out, so there is a new one: phones will ask once more whether to trust it.');
+    } catch (err) {
+      if (!(left > 0)) throw err;
+      console.log(`The https certificate has ${Math.floor(left)} days left, and a new one could not be made (${err.message})`);
+    }
   }
   return { key: fs.readFileSync(keyFile), cert: fs.readFileSync(certFile) };
 }
@@ -655,19 +815,29 @@ if (wled) {
   else if (askable) {
     console.log(`                  The controller did not answer, so assuming ${count} lights until it does. Check the address, or set LEDS=<number>.`);
   }
-  wled.send(frame);
 }
 
-resumePlay();
+{
+  const saved = readRemembered();
+  // With the controller off, or slow to wake after a power cut, there is no asking it how many
+  // lights there are: go by how many there were.
+  if (askable && !asked && Number.isInteger(saved.count) && saved.count > 0 && Array.isArray(saved.strings)) {
+    count = saved.count;
+    strings = saved.strings;
+  }
+  if (!resume(saved)) frame = dimmed(warmWhite(count));
+  frame ??= Buffer.alloc(count * 3); // (an effect is playing: its first frame is a moment away)
+  if (!player.playing) wled?.send(frame);
+}
 if (watching) knock();
 
 // Asked to stop (as a container is, when it is stopped or replaced): write down what is playing
 // first, so the next start carries on with it.
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, () => {
-    if (saving && lastPlay.body) {
+    if (saving) {
       try {
-        fs.writeFileSync(PLAY_FILE, JSON.stringify(lastPlay));
+        replaceFile(PLAY_FILE, toRemember());
       } catch {}
     }
     process.exit(0);
@@ -680,7 +850,16 @@ http.createServer(listener).listen(PORT, () => {
 });
 
 try {
-  https.createServer(loadCert(ips), listener).listen(TLS_PORT, () => {
+  const tls = https.createServer(loadCert(ips), listener);
+  // (This may run for longer than a certificate lasts.)
+  setInterval(() => {
+    try {
+      tls.setSecureContext(loadCert(ips));
+    } catch (err) {
+      console.log(`The https certificate could not be looked after (${err.message})`);
+    }
+  }, 864e5);
+  tls.listen(TLS_PORT, () => {
     secure.on = true;
     for (const name of CERT_NAMES.length ? CERT_NAMES : ips) console.log(`Phone app:        https://${name}:${TLS_PORT}/`);
   });

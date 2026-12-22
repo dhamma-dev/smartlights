@@ -25,8 +25,11 @@ const pattern = (p) => ({
   mix: Array.isArray(p?.mix) && p.mix.length ? p.mix.slice(0, 4).map((m) => [String(m?.[0]), Number(m?.[1]) || 0]) : [['rainbow', 1]],
 });
 
+const GIVE_UP = 30; // frames in a row that fail before a pattern is stopped: a second of them
+
 // show(buf): put a frame (3 bytes a light) on the lights.
-export function createPlayer(show) {
+// trouble(err): a pattern failed again and again, and has been stopped.
+export function createPlayer(show, { trouble = () => {} } = {}) {
   const engine = createEngine(EFFECTS.filter((e) => !e.music));
   let timer = null;
   let playing = null; // { key, effect, settings, brightness }
@@ -37,8 +40,23 @@ export function createPlayer(show) {
   let resting = false; // nobody to show anything to: what is playing is kept, and no frames are made
   let table = null; // { key, list }: the patterns on the phone's map, for drifting among
   let walk = null; // a drift: { id, at(seconds), start (by the clock here), tweak }
+  let failed = 0; // frames in a row that could not be made
 
+  // (Nothing that goes wrong in a pattern may stop the server: it would only be started again,
+  // carry on with the same pattern, and stop again.)
   function tick() {
+    try {
+      draw();
+      failed = 0;
+    } catch (err) {
+      if (++failed === 1) console.log(`A frame of ${playing?.effect} could not be made: ${err.stack}`);
+      if (failed < GIVE_UP) return;
+      stop();
+      trouble(err);
+    }
+  }
+
+  function draw() {
     if (walk) {
       const now = nudge(walk.at((performance.now() - walk.start) / 1000), walk.tweak);
       playing.settings.genes = now.genes;
@@ -64,6 +82,7 @@ export function createPlayer(show) {
     timer = null;
     playing = null;
     walk = null;
+    failed = 0;
   }
 
   return {
@@ -91,6 +110,13 @@ export function createPlayer(show) {
     // What is being played, for looking into why something does not look as it should.
     get now() {
       return playing && { effect: playing.effect, settings: playing.settings, brightness: playing.brightness, drifting: !!walk, lights: lights?.placed };
+    },
+    // Change how it is played, leaving what is played alone: any of { palette, speed, size, brush, brightness }.
+    adjust(some) {
+      if (!playing) return;
+      const { brightness, ...rest } = some;
+      Object.assign(playing.settings, rest);
+      if (brightness !== undefined) playing.brightness = brightness;
     },
     stop,
     // The set of lights changed: what was known about the old set is no use.
@@ -164,7 +190,7 @@ export function createPlayer(show) {
           brush: String(s.brush || '#ffffff'), text: String(s.text || '').slice(0, 80),
           // For the morphing pattern (public/fx-morph.js): its dials, and the palettes it mixes.
           genes: Array.isArray(s.genes) ? s.genes.slice(0, 200).map(Number) : null,
-          mix: Array.isArray(s.mix) ? s.mix.slice(0, 4).map((m) => [String(m[0]), Number(m[1]) || 0]) : null,
+          mix: Array.isArray(s.mix) ? s.mix.slice(0, 4).map((m) => [String(m?.[0]), Number(m?.[1]) || 0]) : null,
         },
         brightness: Math.min(1, Math.max(0, Number(body.brightness ?? 1))),
       };
