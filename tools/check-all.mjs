@@ -1,4 +1,4 @@
-// Runs every check there is (tools/check-*.mjs), and says which passed: about a minute.
+// Runs every check there is (tools/check-*.mjs), and says which passed: about two minutes.
 //
 //   npm test
 //
@@ -25,9 +25,11 @@ const run = (name) => new Promise((done) => {
   });
 });
 
-// The checks of the server go by the clock, so they have the machine to themselves; the rest are only sums.
-const FIRST = ['check-server.mjs', 'check-home.mjs'];
-const passed = [...await Promise.all(FIRST.map(run)), ...await Promise.all(names.filter((name) => !FIRST.includes(name)).map(run))];
+// Those that go by the clock have the machine to themselves: the checks of the server, then the one
+// with a camera that must keep up. The rest are only sums.
+const TIMED = [['check-server.mjs', 'check-home.mjs'], ['check-still.mjs']];
+const passed = [];
+for (const some of [...TIMED, names.filter((name) => !TIMED.flat().includes(name))]) passed.push(...await Promise.all(some.map(run)));
 const bad = passed.filter((ok) => !ok).length;
 console.log(bad ? `${bad} of ${passed.length} checks failed` : `all ${passed.length} checks passed`);
 process.exit(bad ? 1 : 0);

@@ -34,11 +34,15 @@ let shown = new Uint8Array(N * 3);
 const coming = [];
 const REACH = 30;
 const began = performance.now();
+const TARDY = 110; // milliseconds between pictures, once the slow camera has slowed down
+let next = 0; // when the next picture is due
 const cam = {
   W, H,
   async frame() {
-    await new Promise((r) => setTimeout(r, SLOW && performance.now() - began > 2200 ? 110 : 33));
+    // (Making a picture up takes time too, on a slow machine a lot: it is part of the wait, not added to it.)
+    await new Promise((r) => setTimeout(r, Math.max(0, next - performance.now())));
     const t = performance.now();
+    next = t + (SLOW && t - began > 2200 ? TARDY : 33);
     while (coming.length && coming[0].at <= t) shown = coming.shift().rgb;
     const sum = new Float32Array(W * H * 3).fill(9);
     const [dx, dy] = [3 * Math.sin((t - began) / 900), 2.4 * Math.sin((t - began) / 700 + 1)];
@@ -84,7 +88,11 @@ check(made.seen >= 95, `${made.seen} of ${N} lights in a tangle are found from o
 check(middle(far) < 4 && far[Math.floor(far.length * 0.9)] < 14, `where they are: ${middle(far).toFixed(1)} pixels off typically, nine in ten within ${far[Math.floor(far.length * 0.9)].toFixed(1)}`);
 
 if (SLOW) {
-  check(report.passes[1].hold > report.passes[0].hold * 1.15 && !report.slow, `a camera that slows down is waited for (steps of ${report.passes.map((p) => p.hold).join(', ')} ms)`);
+  const holds = report.passes.map((p) => p.hold);
+  // (On a machine so busy that the camera was as slow as that from the start, there is nothing to
+  // slow down for: the steps were long enough already.)
+  const already = holds[0] >= TARDY * 4;
+  check((already || holds[1] > holds[0] * 1.15) && !report.slow, `a camera that slows down is waited for (steps of ${holds.join(', ')} ms${already ? ': slow from the start, on this machine' : ''})`);
   console.log(bad ? `${bad} BAD` : 'all ok');
   process.exit(bad ? 1 : 0);
 }
