@@ -14,8 +14,9 @@ const sideways = (l) => (Math.abs(l) < 0.5 ? 'Straight' : `${Math.abs(Math.round
 
 export function openStand() {
   const { layout } = link;
-  if (!layout?.map || layout.flat) return toast('There is nothing to turn yet: scan the lights first.');
+  if (!layout?.map) return toast('There is nothing to turn yet: scan the lights first.');
   const { id } = layout.map;
+  const sheetLike = layout.flat; // (lying down, or seen from one spot: it only turns round as a picture does)
   // The layout as it is without its lean, which is put back in the drawing: it can then be changed.
   const was = { yaw: layout.yaw || 0, lean: layout.lean || 0 };
   const pos = layout.pos.slice();
@@ -29,11 +30,11 @@ export function openStand() {
   let lean = was.lean;
   let open = true;
   const canvas = h('canvas', { class: 'stand', 'aria-label': 'The lights, seen from where you watch. Drag to turn them.' });
-  const turn = turnable(canvas, { yaw: 0 });
+  const turn = sheetLike ? { yaw: 0, spin: 0, held: false, coast() {} } : turnable(canvas, { yaw: 0 });
   const around = bar({ label: 'Turn', min: -180, max: 180, value: 0, onmove: (v) => ((turn.yaw = v * rad), (turn.spin = 0)) });
-  const most = Math.max(30, Math.ceil(Math.abs(lean))); // (the older app's slider goes right round)
-  const up = bar({ label: 'Lean', min: -most, max: most, value: lean, say: sideways, onmove: (v) => (lean = v) });
-  const straight = h('button', { class: 'pill', style: { background: 'var(--up2)' }, onclick: () => up.set((lean = 0), true) }, 'Stand it straight');
+  const most = sheetLike ? 180 : Math.max(30, Math.ceil(Math.abs(lean))); // (the older app's slider goes right round)
+  const up = bar({ label: sheetLike ? 'Turn' : 'Lean', min: -most, max: most, value: lean, say: sideways, onmove: (v) => (lean = v) });
+  const straight = h('button', { class: 'pill', style: { background: 'var(--up2)' }, onclick: () => up.set((lean = 0), true) }, sheetLike ? 'As it was scanned' : 'Stand it straight');
   const saved = async () => {
     const next = { yaw: was.yaw + turn.yaw, lean };
     if (Math.abs(turn.yaw) < 0.01 && lean === was.lean) return;
@@ -41,12 +42,12 @@ export function openStand() {
     toast('Kept. Everything now faces you.', 'Undo', () => link.do('scan-stand', { id, ...was }).catch(() => {}));
   };
   const made = sheet({
-    title: 'Where you watch from', tall: true,
+    title: sheetLike ? 'Which way is up' : 'Where you watch from', tall: true,
     onclose() {
       open = false;
       saved().then(() => link.do('carry-on', {}, { quiet: true }).catch(() => {}));
     },
-    body: [h('p', { class: 'quiet' }, 'Stand where you usually watch. Turn the picture until the real lights are red on your left, blue on your right.'), canvas, around, up,
+    body: [h('p', { class: 'quiet' }, 'Stand where you usually watch. Turn the picture until the real lights are red on your left, blue on your right.'), canvas, sheetLike ? null : around, up,
       h('div', { class: 'row gap' }, straight)],
   });
   made.box.querySelector('.scroller').classList.add('steady');

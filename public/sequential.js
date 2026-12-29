@@ -47,6 +47,9 @@ export async function oneAtATime({ video, count, sendFrame, onStatus, onProgress
 
   // Brightest spot that appeared in `lum` compared with `base`.
   // `need` is how strong a spot must be to count, set from how noisy this pair of pictures is.
+  // (No more than a few times what two pictures of the dark differed by: where the lights glare, a
+  // good part of the picture changes with them, and that is no noise.)
+  let quiet = Infinity;
   const compare = (lum, base) => {
     hist.fill(0);
     for (let i = 0; i < diff.length; i++) {
@@ -59,7 +62,8 @@ export async function oneAtATime({ video, count, sendFrame, onStatus, onProgress
       seen += hist[level];
       if (seen >= (diff.length / 3) * 0.9) break;
     }
-    const need = Math.max(12, level * 4 + 6);
+    const need = Math.max(12, Math.min(level, quiet * 2 + 4) * 4 + 6);
+    last = level;
 
     let v = 0;
     let bx = -1;
@@ -95,6 +99,8 @@ export async function oneAtATime({ video, count, sendFrame, onStatus, onProgress
     return { seen: true, v, need, x: (sx / sum + 0.5) / W, y: (sy / sum + 0.5) / H };
   };
 
+  let last = 0; // how much nine tenths of the picture had changed by at most, in the last comparison
+
   // A frame with the given lights blue and the rest off.
   const blue = (lit) => {
     const buf = new Uint8Array(count * 3);
@@ -108,6 +114,8 @@ export async function oneAtATime({ video, count, sendFrame, onStatus, onProgress
   await sendFrame(off);
   await sleep(1500);
   const dark = await grab();
+  compare(await grab(), dark);
+  quiet = last;
   check();
 
   // 2. Flash a few lights to measure the delay between sending a frame and the camera seeing it.

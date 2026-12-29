@@ -101,6 +101,12 @@ const CODE = new URLSearchParams(globalThis.location?.search).has('paired') ? 'p
 // blue lost next to nothing. Should it ever get in the way, ?plain in the page's address leaves
 // the lights as they were.
 const PAINT = new URLSearchParams(globalThis.location?.search).has('plain') ? null : { blue: 0.14, green: 0.42 };
+// Where that costs the camera too much, the placed lights turn turquoise instead, with all of their
+// blue left in, and only if that costs too much as well does the paint come off. (On a strip with a
+// light every 5 mm, 29 Dec, green lights read as blue 27 and 42 times in a hundred, plain ones 71
+// and 75: the red of the lights beside them drowns the little blue that is left. Turquoise has not
+// been tried on real lights yet.)
+const PAINT_BLUER = { blue: LEVEL.blue, green: 0.3 };
 // The paint comes off if the painted lights show their own colour this much less of the time than
 // the plain ones do. (Unpainted, on the walks recorded so far, they show it more of the time: they
 // are the lights seen best.)
@@ -433,11 +439,13 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const troubles = []; // [seconds into the walk, what went wrong in a working-out], for the notes
   const began = performance.now();
   const painted = new Map(); // light -> when it was first shown on the tree as placed (seconds in); once shown, it stays so
+  let paint = PAINT; // the colour they are shown in
+  let bluer = null; // when, and on what evidence, it was changed to PAINT_BLUER
   let painting = !!PAINT; // false if the green is found to spoil the camera's reading of the lights
   let paintStopped = null;
   // Sightings of painted lights and of plain ones, each as [the light's own colour, the other, none].
-  const inPaint = [0, 0, 0];
-  const plain = [0, 0, 0];
+  let inPaint = [0, 0, 0];
+  let plain = [0, 0, 0];
   const readings = []; // [seconds in, ...painted, ...plain] at each look, for the notes
   let checkedAt = 0;
   let fedAt = null; // when the last picture was taken
@@ -512,8 +520,17 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
             const bad = (t) => (t[1] + t[2]) / Math.max(1, all(t));
             // (Not on the word of a few lights: one that is half hidden reads badly, painted or not.)
             if (painted.size >= Math.min(20, count / 3) && all(inPaint) >= 600 && all(plain) >= 600 && bad(inPaint) > bad(plain) + PAINT_COSTS) {
-              painting = false;
-              paintStopped = { seconds, painted: inPaint, plain };
+              const why = { seconds, painted: inPaint, plain };
+              if (paint === PAINT) {
+                // The bluer one is judged by itself, from here on.
+                paint = PAINT_BLUER;
+                bluer = why;
+                inPaint = [0, 0, 0];
+                plain = [0, 0, 0];
+              } else {
+                painting = false;
+                paintStopped = why;
+              }
             }
           }
           if (painting) for (const i of placed) if (!painted.has(i)) painted.set(i, seconds);
@@ -598,10 +615,10 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
   const show = (points, seconds) => onProgress({ points: onScreen(points), placed: placed.size, read: new Set([...placed, ...waited.keys()]).size, seconds, longest: LONGEST / 1000, still, quiet: (performance.now() - mostAt) / 1000, marks: placed.size > MARK_FROM * count && placed.size < count, onTree: painting && !replay, quick: hold < 110, slow: slow(seconds) });
   const SAY = 'Move steadily round the lights, as far round as you can get, keeping them in the picture. On the tree, a light blinks red and green once it is placed, a couple of seconds after the camera has a clear view of it, and red and blue until then. When everything in view is green, move on; keep stepping sideways rather than turning on the spot.';
   // A step of the pattern as it is sent: the placed lights with their blue shown as green.
-  const [paintGreen, paintBlue] = PAINT ? [Math.round(255 * PAINT.green), Math.round(255 * PAINT.blue)] : [0, 0];
   const dressed = (step) => {
     if (!painting || !painted.size) return step;
     const frame = step.slice();
+    const [paintGreen, paintBlue] = [Math.round(255 * paint.green), Math.round(255 * paint.blue)];
     for (const i of painted.keys()) {
       if (!frame[i * 3 + 2]) continue; // showing red
       frame[i * 3 + 1] = paintGreen;
@@ -768,7 +785,7 @@ export async function newScan({ video, count, sendFrame, signal, until, onStatus
     await player;
     Object.assign(notes, { seconds: Math.round(seconds * 10) / 10, sent, frames, holds, rate: rate && Math.round(rate * 10) / 10, ...sensors.stop() });
   }
-  Object.assign(notes, { solves, troubles, painted: [...painted], readings, paintStopped, spots, hinted: [follower.tracks.filter((tr) => tr.parts?.hinted).length, follower.tracks.filter((tr) => tr.parts).length] });
+  Object.assign(notes, { solves, troubles, painted: [...painted], readings, bluer, paintStopped, spots, hinted: [follower.tracks.filter((tr) => tr.parts?.hinted).length, follower.tracks.filter((tr) => tr.parts).length] });
   if (stopped) {
     solver.close();
     // Cancelled or broken off: no map is kept. What the phone saw is still handed over if the walk

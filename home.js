@@ -55,6 +55,7 @@ export function createHome(folder) {
       timers: { on: { set: false, at: 'dusk', shift: 0, play: 'last' }, off: { set: false, at: '23:00' }, done: {} },
       place: null, // { zone, lat, lon, exact }
       front: {}, // scan id -> how far it is turned, so that the front is where the lights are watched from
+      above: {}, // scan id -> whether it is looked down on, where that is not as it seems (public/layout.js)
       round: { of: 'favourites', every: 5 },
       key: crypto.randomBytes(5).toString('hex'), // in the simple addresses, so that no web page can guess them
     }),

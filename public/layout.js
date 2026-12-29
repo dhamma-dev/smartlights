@@ -1,12 +1,13 @@
 // Where the lights are, as the effects are to see them: worked out from the saved scans in one
 // place, for the server (which plays the effects) and for any page that draws the lights, so that
-// all of them agree. The present app has an older way of its own (placeLights in app.js), and for
-// the same scan both give the same positions.
+// all of them agree. The older app has a way of its own (placeLights in app.js), and for the same
+// scan both give the same positions, but for lights lying down, which it does not know about.
 //
 //   mapsOf(views, count)      the maps there are for that many lights
 //   chosen(maps, id)          the one to use: the one asked for, or the newest in 3D
 //   spotsOf(map)              what space.js needs to work a map out, for a scan of the old kind
-//   place(map, { ... })       -> { pos, ok, strings, flat, sure, guess }
+//   liesFlat(points)          whether a map in 3D is of lights lying down (on a floor, a table)
+//   place(map, { ... })       -> { pos, ok, strings, flat, above, sure, guess }
 
 import { turn } from './angle.js';
 
@@ -40,17 +41,34 @@ export function spotsOf(map, most = 200) {
 
 const rounded = (v) => Math.round(v * 1e5) / 1e5;
 
+// Lights on a floor: next to no height, and spread both ways across it. (A string along a shelf has
+// next to no height either, but no depth, and is looked at from the front.)
+export function liesFlat(points) {
+  const there = points.filter(Boolean);
+  if (there.length < 8) return false;
+  const [wide, high, deep] = [0, 1, 2].map((k) => {
+    const all = there.map((p) => p[k]).sort((a, b) => a - b);
+    return all[Math.floor(all.length * 0.95)] - all[Math.floor(all.length * 0.05)];
+  });
+  return high < 0.3 * Math.min(wide, deep);
+}
+
 // space: { points, sure, flat }, the map worked out in 3D (its own `solved`, or from space.js).
 // yaw: how far the lights are turned, so that the front is where they are watched from (radians).
-export function place(map, { count, strings, space = map?.solved, yaw = 0 }) {
+// above: whether they are looked down on. Lights lying down are, unless told otherwise: they are
+// then a flat picture with the far side at the top, and fire burns across the floor from the near
+// side, instead of climbing the few centimetres there are.
+export function place(map, { count, strings, space = map?.solved, yaw = 0, above = null }) {
   const pos = new Float32Array(count * 3);
   const ok = new Uint8Array(count);
-  if (!map) return { ...standIn(count), strings, flat: false, sure: null, guess: true };
+  if (!map) return { ...standIn(count), strings, flat: false, above: false, sure: null, guess: true };
   const solid = space && !space.flat && space.points.length === count;
+  const down = !!solid && (above ?? liesFlat(space.points));
   if (solid) {
     space.points.forEach((p, i) => {
       if (!p) return;
-      pos.set(yaw ? turn(p, yaw, 0) : p, i * 3);
+      pos.set(yaw || down ? turn(p, yaw, down ? Math.PI / 2 : 0) : p, i * 3);
+      if (down) pos[i * 3 + 2] = 0;
       ok[i] = 1;
     });
   } else {
@@ -82,7 +100,7 @@ export function place(map, { count, strings, space = map?.solved, yaw = 0 }) {
     }
   }
   for (let i = 0; i < pos.length; i++) pos[i] = rounded(pos[i]);
-  return { pos, ok, strings, flat: !solid, sure: solid ? space.sure ?? null : null, guess: false };
+  return { pos, ok, strings, flat: !solid || down, above: down, sure: solid ? space.sure ?? null : null, guess: false };
 }
 
 // Not scanned yet: a tree with the wire wound up it from the ground, which is how most are hung.

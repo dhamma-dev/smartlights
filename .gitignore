@@ -17,3 +17,5 @@ captures/
 truth/
 # Recordings from the phone, as the user saves them: large, and pictures of the room.
 phonescans/
+# A copy of the scans and favourites, for running the lights away from home (tools/away.mjs).
+away/

@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "test": "node tools/check-all.mjs"
+    "test": "node tools/check-all.mjs",
+    "away": "node tools/away.mjs"
   },
   "dependencies": {
     "three": "^0.187.0"
