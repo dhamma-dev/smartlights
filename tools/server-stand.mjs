@@ -33,7 +33,7 @@ export const b64 = (a) => Buffer.from(a.buffer ?? a).toString('base64');
 
 // A stand-in for the controller: answers on its web port, and keeps the frames it is sent.
 export async function controller() {
-  const web = http.createServer((req, res) => res.end(JSON.stringify({ hw: { led: { ins: [{ start: 0, len: LIGHTS }] } } }))).listen(0);
+  const web = http.createServer((req, res) => res.end(JSON.stringify({ hw: { led: { ins: [{ start: 0, len: LIGHTS }] } }, leds: { count: LIGHTS } }))).listen(0);
   const udp = dgram.createSocket('udp4');
   const frames = [];
   udp.on('message', (m) => frames.push(m.subarray(10)));

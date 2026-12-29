@@ -16,6 +16,7 @@ export const median = (list) => [...list].sort((a, b) => a - b)[list.length >> 1
 
 // A 640-wide view of the camera (or `W` wide). frame() waits for the next new picture and returns it with its time.
 export function makeCamera(video, W = 640) {
+  if (!video.videoWidth) throw new Error('The camera is not giving a picture yet. Try again in a moment.');
   const H = Math.round((W * video.videoHeight) / video.videoWidth);
   const canvas = document.createElement('canvas');
   canvas.width = W;
@@ -154,7 +155,9 @@ function brightness(px, n) {
 // camera stood at the start of the pass. `found.anchor` describes that picture; hand it to a later
 // pass as `anchor` and that pass's positions are given as this pass's camera saw them, however
 // the camera has drifted in between (it needs this pass to have lit every light).
-export async function codedPass({ cam, count, lit, sendFrame, check, onStep, report, anchor = null }) {
+// `pace`: the least milliseconds a step is shown for. A phone kept busy may give fewer pictures while
+// the pattern plays than it did just before it: `report.pace` says what they really called for.
+export async function codedPass({ cam, count, lit, sendFrame, check, onStep, report, anchor = null, pace = 0 }) {
   const { W, H } = cam;
   const n = W * H;
   const scratch = new Int8Array(n);
@@ -243,7 +246,7 @@ export async function codedPass({ cam, count, lit, sendFrame, check, onStep, rep
   // The camera's delay is not steady (a phone's can wander by a quarter of a second), so it is
   // read from the recording itself, afresh for every bit. A blue-to-red mark opens the code, and a
   // red-to-blue mark closes it so the recording knows when it has seen everything.
-  const hold = Math.max(120, interval * 4);
+  const hold = Math.max(120, interval * 4, pace);
   const codes = new Map(lit.map((i) => [i, codeword(i)]));
   const steps = [];
   for (let bit = 0; bit < BITS; bit++) {
@@ -300,12 +303,17 @@ export async function codedPass({ cam, count, lit, sendFrame, check, onStep, rep
 
   await sleep(interval * 3); // a few steady all-blue pictures before the first mark
   const sent = [];
-  for (let k = 0; k < play.length; k++) {
-    if (k % 2 === 0) check();
-    await sendFrame(play[k]);
-    sent.push(performance.now());
-    onStep((k + 1) / play.length);
-    await sleep(hold);
+  try {
+    for (let k = 0; k < play.length; k++) {
+      if (k % 2 === 0) check();
+      await sendFrame(play[k]);
+      sent.push(performance.now());
+      onStep((k + 1) / play.length);
+      await sleep(hold);
+    }
+  } catch (err) {
+    recording = false; // (stopped, or the lights could not be reached: the camera is let go too)
+    throw err;
   }
   // Keep recording until the final all-blue has clearly arrived.
   const ended = sent[sent.length - 1];
@@ -365,6 +373,9 @@ export async function codedPass({ cam, count, lit, sendFrame, check, onStep, rep
 
   const found = new Map();
   found.anchor = { lights, cand };
+  const played = frames.filter((f) => f.t > sent[0] && f.t < ended);
+  const gaps = played.slice(1).map((f, k) => f.t - played[k].t).sort((a, b) => a - b);
+  report.pace = Math.round(Math.min(600, (gaps[Math.floor(gaps.length * 0.8)] || interval) * 4));
   Object.assign(report, { hold: Math.round(hold), frames: frames.length, moved: Math.round(furthest * 10) / 10 });
 
   // How much each picture differs from the one before it. A picture caught while the lights were

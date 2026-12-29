@@ -2,15 +2,21 @@
 // lights while they blink, with the phone's own account of how it is turned. Here it is asked for
 // in three short lines, then one number and one hint at a time, and at the end the tree appears.
 //
+// Lights lying on a floor or hung flat on a wall are better taken from one spot (calibrate.js): the
+// phone is held still over them, and those missed at first are looked for again with the rest dark,
+// so lights that touch do not drown one another.
+//
 //   ?cam=sim          the simulator is the camera
 //   ?replay=<name>    a recorded walk (recordings/<name>.json in the data folder) is gone through again
 
+import { calibrate } from '../calibrate.js';
+import { place } from '../layout.js';
 import { askMotion, newScan, scanMark } from '../newscan.js';
 import { get, link } from './link.js';
 import { play } from './play.js';
 import { openStand } from './stand.js';
 import { draw, modelOf } from './tree.js';
-import { $, h, icon, plural, still, toast } from './ui.js';
+import { $, h, icon, plural, still as calm, toast } from './ui.js';
 
 const asked = new URLSearchParams(location.search);
 const LAB = asked.get('cam') === 'sim';
@@ -33,19 +39,40 @@ export function openScan() {
   s.hint = h('p', { role: 'status', hidden: true });
   s.gauge = h('i');
   s.track = h('div', { class: 'gauge', hidden: true }, s.gauge);
-  s.steps = h('ol', {}, ...[['moon', 'Other lights off, if you can.'], ['photo', 'Hold the phone up, with the whole tree in the picture.'], ['redo', 'Walk slowly sideways, all the way round. Lights that turn green are done.']].map(([i, text]) => h('li', {}, icon(i), h('span', {}, text))));
+  s.steps = h('ol', {});
+  s.ways = h('div', { class: 'seg', role: 'group', 'aria-label': 'How to scan', hidden: !!REPLAY }, ...Object.keys(WAYS).map((id) => h('button', { onclick: () => chooseWay(id) }, WAYS[id].name)));
   s.quick = h('input', { type: 'checkbox', class: 'switch', role: 'switch', 'aria-label': 'Faster: the camera at 60 pictures a second', checked: localStorage.getItem('quick') === '1', onchange: (e) => localStorage.setItem('quick', e.target.checked ? '1' : '0') });
   s.faster = h('label', { class: 'row', hidden: true }, h('span', { style: { flex: 1 } }, 'Faster', h('small', { class: 'quiet', style: { display: 'block' } }, 'Camera at 60 pictures a second')), s.quick);
-  s.go = h('button', { class: 'big solid', onclick: () => run(REPLAY ? null : askMotion()) }, 'Start');
-  s.stop = h('button', { class: 'big', onclick: close }, 'Not now');
+  // (What these two do changes as the scan goes on, so it is set as `onclick`, which holds one thing
+  // at a time. Given to `h`, the first would stay for good: until 29 Dec, Finish also did what Start
+  // had, and a second scan nobody saw went on blinking the lights.)
+  s.go = h('button', { class: 'big solid' }, 'Start');
+  s.go.onclick = () => run(s.way === 'still' || REPLAY ? null : askMotion());
+  s.stop = h('button', { class: 'big' }, 'Not now');
+  s.stop.onclick = close;
   s.box = h('section', { id: 'scan', role: 'dialog', 'aria-label': 'Scan the lights' }, s.view,
-    h('div', { class: 'foot' }, s.title, s.track, s.steps, s.hint, s.faster, h('div', { class: 'row' }, s.stop, s.go)));
+    h('div', { class: 'foot' }, s.ways, s.title, s.track, s.steps, s.hint, s.faster, h('div', { class: 'row' }, s.stop, s.go)));
   $('#app').append(s.box);
+  chooseWay(REPLAY ? 'walk' : localStorage.getItem('scan-way') || 'walk');
   for (const type of ['resize', 'loadedmetadata', 'playing']) s.video.addEventListener(type, fit);
   addEventListener('resize', fit);
   if (REPLAY) return;
   if (LAB) return void startCamera().catch(() => setTimeout(() => s && startCamera().catch((err) => trouble(err)), 4000));
   startCamera().catch(trouble);
+}
+
+// Two ways to scan: round something with depth to it, or from one spot.
+const WAYS = {
+  walk: { name: 'Walk round', title: 'Walk once round the lights', steps: [['moon', 'Other lights off, if you can.'], ['photo', 'Hold the phone up, with the whole tree in the picture.'], ['redo', 'Walk slowly sideways, all the way round. Lights with a green dot on the screen are done.']] },
+  still: { name: 'From one spot', title: 'Hold still over the lights', steps: [['moon', 'For lights on the floor or flat on a wall.'], ['photo', 'Get every light in the picture, filling it as well as you can.'], ['check', 'Keep still for about twenty seconds.']] },
+};
+function chooseWay(id) {
+  s.way = WAYS[id] ? id : 'walk';
+  if (!REPLAY) localStorage.setItem('scan-way', s.way);
+  [...s.ways.children].forEach((b, k) => b.setAttribute('aria-pressed', String(Object.keys(WAYS)[k] === s.way)));
+  s.title.textContent = WAYS[s.way].title;
+  s.steps.replaceChildren(...WAYS[s.way].steps.map(([i, text]) => h('li', {}, icon(i), h('span', {}, text))));
+  s.faster.hidden = s.way === 'still' || !s.canFaster;
 }
 
 export function close() {
@@ -96,7 +123,8 @@ async function startCamera() {
     await new Promise((r) => setTimeout(r, 50));
   }
   if (!s) return;
-  s.faster.hidden = !(LAB || stream.getVideoTracks()[0]?.getCapabilities?.().frameRate?.max >= 50);
+  s.canFaster = LAB || stream.getVideoTracks()[0]?.getCapabilities?.().frameRate?.max >= 50;
+  s.faster.hidden = !s.canFaster || s.way === 'still';
   fit();
 }
 // Whether new pictures are really arriving: a phone's camera is prone to freezing after a while.
@@ -191,15 +219,51 @@ function hintFor(now, count) {
   }
   if (now.placed < 3) return 'Keep the whole tree in the picture, and start walking.';
   if (now.quiet > 8) return `Keep walking. ${now.onTree ? 'What still blinks blue is to come.' : 'The far side is to come.'}`;
-  return 'Good. Keep walking, slowly, the same way round.';
+  return now.onTree ? 'Good. Keep walking, slowly, the same way round.' : 'Good. Keep walking, slowly. Green dots here on the screen show what is done.';
+}
+
+// From one spot: the blinking is read three times over at most, each time with only what is still
+// missing lit. What went on is noted on the server, as for a walk.
+async function fromOneSpot(me, count) {
+  const report = {};
+  const began = performance.now();
+  me.hint.textContent = 'Hold still. The lights blink red and blue for a few seconds at a time.';
+  let far = 0;
+  const noted = (more) => !LAB && fetch(`/api/recording/${Date.now()}.json`, { method: 'POST', body: JSON.stringify({ kind: 'scan from one spot', agent: navigator.userAgent, ...report, ...more }) }).catch(() => {});
+  try {
+    const made = await calibrate({
+      video: me.video, count, strings: link.now.strings, sendFrame: (rgb) => link.show(rgb), signal: me.abort.signal, report,
+      onStatus(text) {
+        if (/^Looking/.test(text)) me.hint.textContent = 'Keep holding still. Now the ones that were missed, with the rest dark.';
+        if (/one at a time/.test(text)) me.hint.textContent = 'Few were seen that way, so now one at a time. Rest the phone on something: this takes a minute.';
+      },
+      onProgress(part, points) {
+        if (s !== me) return;
+        const seen = points.filter((p) => p.seen);
+        far = Math.max(far, Math.min(1, part));
+        me.gauge.style.width = `${far * 100}%`;
+        me.title.textContent = seen.length ? `${seen.length} of ${count}` : 'Reading the lights';
+        mark(seen.map((p) => ({ x: p.x, y: p.y, state: 'done' })));
+      },
+    });
+    noted({ seen: made.seen });
+    // The same picture as a layout: across and up, fitted from -1 to 1.
+    const there = place({ views: [made], solved: null }, { count, strings: link.now.strings });
+    const points = made.points.map((_, i) => (there.ok[i] ? [there.pos[i * 3], there.pos[i * 3 + 1], 0] : null));
+    return { ...made, solved: { points, sure: made.points.map((p) => p.seen), flat: true, still: true, seconds: Math.round((performance.now() - began) / 1000) } };
+  } catch (err) {
+    if (!me.abort.signal.aborted) noted({ error: err.message });
+    throw err;
+  }
 }
 
 async function run(motion) {
   const me = s;
+  if (!me || me.phase !== 'ask') return; // (one scan at a time)
   me.phase = 'walk';
   me.left = false;
   me.abort = new AbortController();
-  me.steps.hidden = me.faster.hidden = true;
+  me.steps.hidden = me.faster.hidden = me.ways.hidden = true;
   me.hint.hidden = me.track.hidden = false;
   me.hint.textContent = 'Getting ready…';
   me.title.textContent = 'Starting';
@@ -216,9 +280,10 @@ async function run(motion) {
       replay.speed = Number(asked.get('speed')) || 4;
       me.shape = replay.picture;
       fit();
-    } else if (!LAB && !(await alive(me.video))) await startCamera();
+    } else if (!me.video.videoWidth || (!LAB && !(await alive(me.video)))) await startCamera();
     simCamera()?.only?.(true);
     const lab = LAB && !REPLAY ? { turning: () => simCamera().turning(), focal: simCamera().focal() } : null;
+    if (me.way === 'still') return void (await done(me, await fromOneSpot(me, count), null));
     const quick = !REPLAY && me.quick.checked && (LAB || me.video.srcObject?.getVideoTracks()[0]?.getCapabilities?.().frameRate?.max >= 50);
     if (lab) simCamera().walk(true);
     const made = await newScan({
@@ -285,7 +350,8 @@ async function done(me, made, replay) {
   if (!id) throw new Error(`${made.seen} of ${plural(made.count, 'light')} were found, but the scan could not be saved. Is there room on the disk?`);
   // A scan from one spot is no map in depth: it does not take the place of one that is.
   const inUse = maps.find((m) => m.inUse);
-  const beside = flat && inUse && !inUse.flat;
+  const still = !!made.solved.still; // (from one spot by choice, not for want of walking)
+  const beside = flat && !still && inUse && !inUse.flat;
   if (!beside) await link.do('scan-use', { id });
   scanMark.clear();
   me.phase = 'over';
@@ -293,9 +359,11 @@ async function done(me, made, replay) {
   me.video.hidden = me.marks.hidden = me.track.hidden = true;
   me.result.hidden = false;
 
+  const stands = place({ views: [made], solved: made.solved }, { count: made.count, strings: link.now.strings });
   const rest = made.count - made.seen;
   me.title.textContent = rest === 0 ? `All ${made.count} found` : `${made.seen} of ${made.count} found`;
   me.hint.textContent = beside ? 'The phone stayed in one place, which does not tell how far off each light is. This scan is kept, and the lights still go by the better one you had. For depth, take a few steps to the side next time.'
+    : still || stands.above ? `${still ? 'Laid out as you see them from here' : 'They lie flat, so they are shown from above'}: the patterns run across them.${rest ? ` The other ${rest === 1 ? 'one is' : `${rest} are`} set between ${rest === 1 ? 'its' : 'their'} neighbours on the wire.` : ''}`
     : flat ? 'Seen from one place, so the lights are laid out flat. For depth, scan again and walk a few steps to the side.'
       : rest ? `The other ${rest === 1 ? 'one is' : `${rest} are`} set between ${rest === 1 ? 'its' : 'their'} neighbours on the wire. On the tree: green was found, red was not.` : 'Every pattern now fits your tree, light for light.';
   // The outcome, on the tree and on the screen, for a few seconds; then the lights play again.
@@ -304,7 +372,7 @@ async function done(me, made, replay) {
   if (!replay) await link.show(outcome).catch(() => {});
   if (!replay) made.later?.(); // (what the phone saw goes to the server now that the map is safe)
   let live = false;
-  const model = modelOf({ n: made.count, pos: Float32Array.from(made.solved.points.flatMap((p) => p || [0, 0, 0])), ok: made.solved.points.map((p) => (p ? 1 : 0)) }, 1700);
+  const model = modelOf({ n: made.count, pos: stands.pos, ok: stands.ok }, 1700);
   const carryOn = async () => {
     if (live) return;
     live = true;
@@ -316,16 +384,16 @@ async function done(me, made, replay) {
   const spin = (t) => {
     if (s !== me) return carryOn();
     const up = Math.min(1, (t - began) / 1400);
-    draw(me.result, model, live && link.frame?.length === outcome.length ? link.frame : outcome.map((v) => v * up), { yaw: still.matches ? 0.3 : 0.3 + (1 - up) * 1.4 + (t - began) / 9000, gain: live ? 1 / Math.max(0.05, link.now.brightness) ** 0.62 : 1.3 });
+    draw(me.result, model, live && link.frame?.length === outcome.length ? link.frame : outcome.map((v) => v * up), { yaw: stands.flat ? (calm.matches ? 0 : 0.25 * Math.sin((t - began) / 2600)) : calm.matches ? 0.3 : 0.3 + (1 - up) * 1.4 + (t - began) / 9000, gain: live ? 1 / Math.max(0.05, link.now.brightness) ** 0.62 : 1.3 });
     requestAnimationFrame(spin);
   };
   requestAnimationFrame(spin);
   me.go.hidden = me.stop.hidden = false;
   me.stop.textContent = 'Done';
   me.stop.onclick = () => (carryOn(), close());
-  if (flat) me.go.hidden = true;
+  if (flat && !still) me.go.hidden = true;
   else {
-    me.go.textContent = 'Turn it to face you';
+    me.go.textContent = stands.flat ? 'Turn it round' : 'Turn it to face you';
     me.go.onclick = async () => {
       close();
       await carryOn();

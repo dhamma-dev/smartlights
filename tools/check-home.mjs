@@ -177,6 +177,17 @@ async function kept() {
   await s.do('scan-restore', { id: 'bbbbbb' });
   check(l3.map.id === 'aaaaaa' && (await s.get('/api/layout')).key === l2.key, 'a scan removed by mistake comes back, as it stood');
 
+  // Lights lying down are looked at from above, unless told otherwise.
+  const lying = Array.from({ length: N }, (_, i) => [Math.sin(i * 0.9), 0.02, Math.cos(i * 0.53)]);
+  await s.send('/api/views', { ...scan('cccccc', 'On the floor'), solved: { points: lying, sure: lying.map(() => true), pictures: 1, seconds: 60 } });
+  await s.do('scan-use', { id: 'cccccc' });
+  const down = await s.get('/api/layout');
+  await s.do('scan-stand', { id: 'cccccc', above: false });
+  const upright = await s.get('/api/layout');
+  check(down.above && down.flat && !upright.above && !upright.flat && down.key !== upright.key, 'lights lying down are seen from above, or not, as asked');
+  await s.do('scan-remove', { id: 'cccccc' });
+  await s.do('scan-use', { id: 'aaaaaa' });
+
   // A copy of everything, put back on another server.
   const copy = await s.get('/api/copy');
   const other = await withScan();

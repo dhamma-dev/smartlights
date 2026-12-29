@@ -28,7 +28,7 @@ const when = (t) => {
   const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(t).setHours(0, 0, 0, 0)) / 864e5);
   return days === 0 ? 'today' : days === 1 ? 'yesterday' : d.toLocaleDateString([], { day: 'numeric', month: 'long', ...(days > 300 ? { year: 'numeric' } : {}) });
 };
-const found = (m) => (m.located === null ? `${plural(m.views, 'viewpoint')}, made the older way` : m.flat ? 'flat, from one place' : m.located === link.now?.count ? `all ${m.located} found` : `${m.located} of ${link.now?.count} found`);
+const found = (m) => (m.located === null ? `${plural(m.views, 'viewpoint')}, made the older way` : m.flat ? `${m.located} of ${link.now?.count} found, from one spot` : m.located === link.now?.count ? `all ${m.located} found` : `${m.located} of ${link.now?.count} found`);
 const newestFirst = (list) => [...list].sort((a, b) => (a.located === null) - (b.located === null) || (b.at || 0) - (a.at || 0) || maps.indexOf(b) - maps.indexOf(a));
 
 function build() {
@@ -76,12 +76,14 @@ function openMap(m) {
   const row = (label, about, run, solid) => h('li', {}, h('button', { class: 'what', onclick: run }, h('b', {}, label), about ? h('small', {}, about) : null), solid || null);
   const made = sheet({ title: m.name, body: [
     older ? null : name,
-    h('p', { class: 'quiet gap' }, [`${found(m)}${m.at ? `, ${when(m.at)}` : ''}${m.seconds ? `, a walk of ${Math.round(m.seconds)} seconds` : ''}.`,
+    h('p', { class: 'quiet gap' }, [`${found(m)}${m.at ? `, ${when(m.at)}` : ''}${m.seconds && !m.still ? `, a walk of ${Math.round(m.seconds)} seconds` : ''}.`,
       m.apart !== null ? `Its lights typically lie ${(m.apart * 100).toFixed(1)}% of the tree’s height from where the other scans put them${closest && closest !== m ? ` (closest is “${closest.name}”, at ${(closest.apart * 100).toFixed(1)}%)` : ', the closest of them all'}.` : '',
-      m.lean ? `It is set to lean ${Math.abs(Math.round(m.lean))}° to the ${m.lean > 0 ? 'left' : 'right'}.` : ''].filter(Boolean).join(' ')),
+      m.moved ? 'The lights lay differently from every other scan here, so there is nothing to compare it with.' : '',
+      m.lean && m.flat ? `It is turned ${Math.abs(Math.round(m.lean))}° to the ${m.lean > 0 ? 'left' : 'right'}.` : m.lean ? `It is set to lean ${Math.abs(Math.round(m.lean))}° to the ${m.lean > 0 ? 'left' : 'right'}.` : ''].filter(Boolean).join(' ')),
     h('ul', { class: 'rows gap' },
       m.inUse ? h('li', {}, h('span', { class: 'what' }, h('b', {}, 'In use')), icon('check')) : row('Use this scan', 'Every pattern goes by it from then on', () => link.do('scan-use', { id: m.id }).then(() => (made.close(), load(), toast(`The lights go by “${m.name}” now.`))).catch(() => {})),
-      m.inUse && !m.flat ? row('Where you watch from, and which way is up', 'Turn it to face you, or stand it straight', () => openStand()) : null,
+      m.inUse ? (m.flat || m.above ? row('Which way is up', 'Turn it round to lie as you see it', () => openStand()) : row('Where you watch from, and which way is up', 'Turn it to face you, or stand it straight', () => openStand())) : null,
+      m.inUse && !m.flat && m.located !== null ? row(m.above ? 'They hang upright' : 'They are lying down', m.above ? 'Shown from above now. Change to seen from the front' : 'On a floor or a table. Change to seen from above', () => link.do('scan-stand', { id: m.id, above: !m.above }).then(() => (made.close(), load(), toast(m.above ? 'Seen from the front now.' : 'Seen from above now.', 'Undo', () => link.do('scan-stand', { id: m.id, above: m.above }).then(load).catch(() => {})))).catch(() => {})) : null,
       older ? null : row('Remove', m.inUse ? 'The newest of the others takes its place' : 'It can be put back straight after', async () => {
         const back = m.inUse;
         if (!(await link.do('scan-remove', { id: m.id }).catch(() => null))) return;

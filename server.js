@@ -19,7 +19,7 @@ import { createPlayer } from './player.js';
 import { createScans, replaceFile } from './store.js';
 import { createHome } from './home.js';
 import { workOut } from './mapper.js';
-import { chosen, mapsOf, place, spotsOf } from './public/layout.js';
+import { chosen, liesFlat, mapsOf, place, spotsOf } from './public/layout.js';
 import { compare } from './public/compare.js';
 import { EFFECTS } from './public/fx-library.js';
 import { BLANK } from './public/fx-ink.js';
@@ -378,7 +378,7 @@ function layoutNow() {
       });
     }
   }
-  const made = place(map, { count, strings, space, yaw: home.home.front[map?.id] || 0 });
+  const made = place(map, { count, strings, space, yaw: home.home.front[map?.id] || 0, above: home.home.above[map?.id] ?? null });
   const key = `home:${crypto.createHash('sha1').update(Buffer.from(made.pos.buffer)).update(made.ok).update(strings.join()).update(String(made.flat)).digest('hex').slice(0, 16)}`;
   layout = { ...made, key, map, count, strings: [...strings] };
   return layout;
@@ -397,7 +397,7 @@ function relayout() {
 const asText = (a) => a && Buffer.from(a.buffer ?? a, a.byteOffset ?? 0, a.byteLength ?? a.length).toString('base64');
 const layoutForPhones = () => {
   const l = layoutNow();
-  return { key: l.key, count, strings, flat: l.flat, guess: l.guess, pos: asText(l.pos), ok: asText(l.ok), sure: l.sure ? asText(Uint8Array.from(l.sure, Number)) : null, map: l.map && { id: l.map.id, name: l.map.name, at: l.map.at }, yaw: home.home.front[l.map?.id] || 0, lean: l.map?.views[0].pose?.roll || 0 };
+  return { key: l.key, count, strings, flat: l.flat, above: l.above, guess: l.guess, pos: asText(l.pos), ok: asText(l.ok), sure: l.sure ? asText(Uint8Array.from(l.sure, Number)) : null, map: l.map && { id: l.map.id, name: l.map.name, at: l.map.at }, yaw: home.home.front[l.map?.id] || 0, lean: l.map?.views[0].pose?.roll || 0 };
 };
 
 // ---- playing a look ----
@@ -786,6 +786,7 @@ function fromElsewhere(req) {
 // The scans, for a list: each with how many lights it placed, and how well it agrees with the rest
 // (how far a light typically is from where the other scans put it, as a share of the tree's height).
 const agreed = new Map();
+const MOVED = 0.15; // further apart than this, and the lights themselves were moved between the two
 function apart(a, b) {
   const key = [a.id, b.id].sort().join();
   if (!agreed.has(key)) {
@@ -802,10 +803,13 @@ function mapsForPhones() {
   const inUse = layoutNow().map?.id;
   const good = maps.filter((m) => m.solved && !m.flat);
   return maps.map((m) => {
-    const others = good.filter((o) => o !== m && m.solved && !m.flat).map((o) => apart(m, o)).filter((v) => v !== null).sort((a, b) => a - b);
+    // (Scans of the lights hung some other way say nothing about how good this one is.)
+    const all = good.filter((o) => o !== m && m.solved && !m.flat).map((o) => apart(m, o)).filter((v) => v !== null).sort((a, b) => a - b);
+    const others = all.filter((v) => v < MOVED);
     return {
       id: m.id, name: m.name, at: m.at, flat: m.flat, views: m.views.length, inUse: m.id === inUse, lean: m.views[0].pose?.roll || 0, yaw: home.home.front[m.id] || 0,
-      located: m.solved ? m.solved.sure.filter(Boolean).length : null, seconds: m.solved?.seconds ?? null, apart: others.length > 1 ? others[others.length >> 1] : null,
+      located: m.solved ? m.solved.sure.filter(Boolean).length : null, seconds: m.solved?.seconds ?? null, still: !!m.solved?.still, apart: others.length > 1 ? others[others.length >> 1] : null, moved: all.length > 1 && !others.length,
+      above: !!m.solved && !m.flat && (home.home.above[m.id] ?? liesFlat(m.solved.points)),
     };
   });
 }
@@ -975,8 +979,13 @@ const ACTS = {
     saveViews(loadViews().map((v) => (v.id === id ? { ...v, name: String(name || v.name).slice(0, 60) } : v)));
     layout = null;
   },
-  // Where the lights are watched from (yaw, radians), and which way is up (lean, degrees).
-  'scan-stand'({ id, yaw, lean }) {
+  // Where the lights are watched from (yaw, radians), which way is up (lean, degrees), and whether
+  // they are looked down on (above).
+  'scan-stand'({ id, yaw, lean, above }) {
+    if (typeof above === 'boolean') {
+      home.home.above[id] = above;
+      home.changed();
+    }
     if (Number.isFinite(yaw)) {
       home.home.front[id] = Math.atan2(Math.sin(yaw), Math.cos(yaw));
       home.changed();

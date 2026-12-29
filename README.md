@@ -85,6 +85,31 @@ WLED=192.168.1.83 node server.js
 
 Without `WLED` it runs with simulated lights: `http://localhost:8080/sim` shows them, `http://localhost:8080/lab` is the phone app pointed at them, and `http://localhost:8080/new?cam=sim` is the new app with the simulator for a camera. `?replay=<name>` there goes through a recorded walk again.
 
+## Scan the lights
+
+In the new app, tap the gear, then Scan again. There are two ways, and the scan keeps to the one used last:
+
+- **Walk round**, for a tree, or anything with a front and a back: walk slowly round the lights with the phone, and each light turns green once its place is known. Every light ends up placed in all three directions.
+- **From one spot**, for lights on a floor or flat on a wall: hold the phone still over them for about twenty seconds. All the lights blink codes at once; then only those that were missed, with the rest dark; then every other one of what is left. This does better where lights lie close together and their glows run into each other. The layout is flat, as seen from there.
+
+Lights that turn out to lie flat are shown, and played, as seen from above. If that is wrong, open the scan under the gear: "They are lying down" and "Which way is up" change it.
+
+## Take the lights somewhere else
+
+The usual server stays at home, so a laptop with this folder on it can stand in for it. At home, before leaving:
+
+```
+npm run away -- pack http://<the usual server>:8080
+```
+
+There, plug the lights in. A WLED controller that cannot find its usual Wi-Fi makes a network of its own (`WLED-AP`, or whatever it is set to): join the laptop and the phone to that, or use it once to tell the controller the Wi-Fi of the house, at `http://4.3.2.1`. Then
+
+```
+npm run away
+```
+
+finds the controller, starts the server with the scans and favourites from home, and says what to open on the phone. No internet is needed.
+
 ## Try the scan on simulated scenes
 
 With simulated lights, the simulator can film a walk round any of its scenes as a phone would, for the new scan to be tried on with the true place of every light known. Open

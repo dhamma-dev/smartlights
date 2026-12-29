@@ -231,6 +231,7 @@ let airAt = 0;
 function tick(t) {
   requestAnimationFrame(tick);
   if (t - last < (turn.held ? 12 : 26)) return;
+  if (document.getElementById('scan')) return void (last = t); // (all of the phone's time is for its camera)
   const dt = Math.min(0.1, (t - last) / 1000);
   last = t;
   turn.coast(dt);
